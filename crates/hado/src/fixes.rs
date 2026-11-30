@@ -15,7 +15,7 @@
 
 use crate::lexer::{lex_full, Span, Tok, TokKind};
 use crate::parser::{self, Ast, DefKind, Item, Node, NodeKind, Pattern, PatternKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One local rewrite. `start..end` is a byte range of the source, `replacement`
 /// is the canonical text written in its place, and `canonical` is the same
@@ -500,7 +500,10 @@ fn catch_all_binding_value(
     Some((binding.to_string(), value.to_string()))
 }
 
-/// 腕の本体を書き写し、束縛と同じ綴りのトークンを scrutinee の値で置き換える。
+/// 腕の本体を書き写し、束縛の自由な参照だけを scrutinee の名前へ置き換える。
+/// 仮引数・入れ子の pattern・field 名は同じ綴りでも束縛の参照ではない。
+/// そこまで置き換えると `fn(x => n)` が `fn(n => n)` になり、`x.x` が
+/// `n.n` になって、正準形が元の意味と食い違う（§57）。
 /// 何も書かれていない本体は書き換えを出さない。
 fn substitute_binding(
     body: &Node,
@@ -516,6 +519,10 @@ fn substitute_binding(
         index,
         ..
     } = *walk;
+    let references: HashSet<(usize, usize)> = crate::names::free_reference_spans(body, binding)
+        .into_iter()
+        .map(|span| (span.line, span.col))
+        .collect();
     let mut replacement = String::new();
     let mut at = index.position(body.span)?;
     while let Some(token) = tokens.get(at) {
@@ -528,7 +535,9 @@ fn substitute_binding(
             None => end,
         };
         let text = &source[token_start..token_end];
-        if text.trim() == binding {
+        let reference =
+            text.trim() == binding && references.contains(&(token.span.line, token.span.col));
+        if reference {
             replacement.push_str(value);
         } else {
             replacement.push_str(text);

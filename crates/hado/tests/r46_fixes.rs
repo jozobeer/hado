@@ -121,3 +121,95 @@ fn spans_map_through_multibyte_text() {
     assert_eq!(fix_at(source, "E516", 2, 12), None);
     assert_eq!(fix_at(source, "E510", 1, 1), None);
 }
+
+#[test]
+fn variable_arm_rewrite_replaces_only_free_references() {
+    // 束縛と同じ綴りでも、影の仮引数と field 名は scrutinee ではない。
+    // 全部置き換えると `fn(x => n)` が `fn(n => n)` になり、`x.x` が `n.n` になる。
+    let shadowed = "\
+def pick n =>\n\
+  if n\n\
+  | 0 => fn(y => 0)\n\
+  | x => fn(x => n + x)\n\
+def main = Int.to_string ((pick 5) 9)\n";
+    let fix = fixes(shadowed)
+        .into_iter()
+        .find(|fix| fix.code == "E512")
+        .expect("E512");
+    assert!(
+        fix.replacement.contains("fn(x => n + x)"),
+        "shadowed parameter was rewritten: {}",
+        fix.replacement
+    );
+    assert!(
+        !fix.replacement.contains("fn(n =>"),
+        "shadowed parameter became the scrutinee: {}",
+        fix.replacement
+    );
+
+    let field = "\
+type R = { x: Int; n: Int }\n\
+def f (n: R): Int => if n | { x = 0 } => 0 | x => x.x\n\
+def main = Int.to_string (f { x = 1; n = 2 })\n";
+    let fix = fixes(field)
+        .into_iter()
+        .find(|fix| fix.code == "E512")
+        .expect("E512 field");
+    assert!(
+        fix.replacement.contains("n.x"),
+        "base was not rewritten: {}",
+        fix.replacement
+    );
+    assert!(
+        !fix.replacement.contains("n.n"),
+        "field name was rewritten: {}",
+        fix.replacement
+    );
+
+    let plain = "type T = | A | B\ndef f (t: T): T => if t | A => A | y => y\ndef main = f A\n";
+    let fix = fixes(plain)
+        .into_iter()
+        .find(|fix| fix.code == "E512")
+        .expect("E512 plain");
+    assert_eq!(fix.replacement.trim(), "t");
+}
+
+#[test]
+fn formatted_variable_arm_keeps_the_captured_value_and_field() {
+    let shadowed = "\
+def pick n =>\n\
+  if n\n\
+  | 0 => fn(_ => 0)\n\
+  | x => fn(x => n + x)\n\
+def main = Int.to_string ((pick 5) 9)\n";
+    assert_eq!(run_formatted(shadowed), "14\n");
+
+    let field = "\
+type R = { x: Int; n: Int }\n\
+def f (n: R): Int => if n | { x = 0 } => 0 | x => x.x\n\
+def main = Int.to_string (f { x = 1; n = 2 })\n";
+    assert_eq!(run_formatted(field), "1\n");
+}
+
+fn run_formatted(source: &str) -> String {
+    let (formatted, _) = hado::fixes::format(source)
+        .expect("settled")
+        .expect("rewritten");
+    let path = std::env::temp_dir().join(format!(
+        "hado-e512-{}-{}",
+        std::process::id(),
+        formatted.len()
+    ));
+    hado::build::executable(&formatted, "t", &path)
+        .unwrap_or_else(|error| panic!("build failed: {error}\n{formatted}"));
+    let output = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(&path).ok();
+    assert!(
+        output.status.success(),
+        "status {:?}\nstdout {}\nstderr {}\nsource:\n{formatted}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}

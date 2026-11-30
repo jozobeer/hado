@@ -1,4 +1,4 @@
-use crate::parser::{Ast, DefKind, Item, Node, NodeKind, Pattern, PatternKind};
+use crate::parser::{Ast, DefKind, Item, Node, NodeKind, Pattern, PatternKind, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const BUILTIN_TYPES: &[&str] = &[
@@ -187,40 +187,56 @@ pub(crate) fn references(node: &Node, name: &str) -> bool {
 }
 
 pub(crate) fn free_names(node: &Node, bound: &BTreeSet<String>, result: &mut BTreeSet<String>) {
-    match &node.kind {
-        NodeKind::Name(name) if !bound.contains(name) => {
-            result.insert(name.clone());
+    walk_free(node, bound, &mut |name, _span| {
+        result.insert(name.to_owned());
+    });
+}
+
+/// 式の中で `name` を自由に参照している位置。仮引数や入れ子の pattern で
+/// 影になっている綴りは含めない。field 名も式の参照ではない。
+pub(crate) fn free_reference_spans(node: &Node, name: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    walk_free(node, &BTreeSet::new(), &mut |found, span| {
+        if found == name {
+            spans.push(span);
         }
+    });
+    spans
+}
+
+fn walk_free(node: &Node, bound: &BTreeSet<String>, visit: &mut impl FnMut(&str, Span)) {
+    match &node.kind {
+        NodeKind::Name(name) if !bound.contains(name) => visit(name, node.span),
         NodeKind::Neg(value) | NodeKind::Not(value) | NodeKind::Field(value, _) => {
-            free_names(value, bound, result)
+            walk_free(value, bound, visit)
         }
         NodeKind::Bin(_, a, b) | NodeKind::Pipe(a, b) => {
-            free_names(a, bound, result);
-            free_names(b, bound, result);
+            walk_free(a, bound, visit);
+            walk_free(b, bound, visit);
         }
         NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
-            free_names(callee, bound, result);
-            free_names_all(args, bound, result);
+            walk_free(callee, bound, visit);
+            walk_free_all(args, bound, visit);
         }
         NodeKind::List(items, tail) => {
-            free_names_all(
+            walk_free_all(
                 items.iter().chain(tail.iter().map(Box::as_ref)),
                 bound,
-                result,
+                visit,
             );
         }
         NodeKind::Record(fields) | NodeKind::NamedConstructor(_, fields) => {
-            free_names_all(fields.iter().map(|(_, value)| value), bound, result);
+            walk_free_all(fields.iter().map(|(_, value)| value), bound, visit);
         }
         NodeKind::Let { pat, value, body } | NodeKind::LetQ { pat, value, body } => {
-            free_names(value, bound, result);
+            walk_free(value, bound, visit);
             let mut bound = bound.clone();
             bind(pat, &mut bound);
-            free_names(body, &bound, result);
+            walk_free(body, &bound, visit);
         }
         NodeKind::DoQ { value, body } => {
-            free_names(value, bound, result);
-            free_names(body, bound, result);
+            walk_free(value, bound, visit);
+            walk_free(body, bound, visit);
         }
         NodeKind::Fn { params, body } => {
             let mut bound = bound.clone();
@@ -230,73 +246,73 @@ pub(crate) fn free_names(node: &Node, bound: &BTreeSet<String>, result: &mut BTr
                     .filter(|p| p.name != "_")
                     .map(|p| p.name.clone()),
             );
-            free_names(body, &bound, result);
+            walk_free(body, &bound, visit);
         }
         NodeKind::BoolBranch { cond, then, els } => {
             for child in [cond, then, els] {
-                free_names(child, bound, result);
+                walk_free(child, bound, visit);
             }
         }
         NodeKind::CondBranch { arms, fallback } => {
-            free_cond_branch(arms, fallback, bound, result);
+            walk_free_cond(arms, fallback, bound, visit);
         }
         NodeKind::PatternBranch {
             scrutinees,
             arms,
             fallback,
         } => {
-            free_pattern_branch(scrutinees, arms, fallback, bound, result);
+            walk_free_pattern(scrutinees, arms, fallback, bound, visit);
         }
         NodeKind::With { args, body, .. } => {
-            free_names_all(args, bound, result);
-            free_names(body, bound, result);
+            walk_free_all(args, bound, visit);
+            walk_free(body, bound, visit);
         }
         _ => {}
     }
 }
 
-fn free_names_all<'a>(
+fn walk_free_all<'a>(
     nodes: impl IntoIterator<Item = &'a Node>,
     bound: &BTreeSet<String>,
-    result: &mut BTreeSet<String>,
+    visit: &mut impl FnMut(&str, Span),
 ) {
     for node in nodes {
-        free_names(node, bound, result);
+        walk_free(node, bound, visit);
     }
 }
 
-fn free_cond_branch(
+fn walk_free_cond(
     arms: &[(Node, Node)],
     fallback: &Option<Box<Node>>,
     bound: &BTreeSet<String>,
-    result: &mut BTreeSet<String>,
+    visit: &mut impl FnMut(&str, Span),
 ) {
     for (condition, body) in arms {
-        free_names(condition, bound, result);
-        free_names(body, bound, result);
+        walk_free(condition, bound, visit);
+        walk_free(body, bound, visit);
     }
     if let Some(body) = fallback {
-        free_names(body, bound, result);
+        walk_free(body, bound, visit);
     }
 }
 
-fn free_pattern_branch(
+fn walk_free_pattern(
     scrutinees: &[Node],
     arms: &[(Vec<Pattern>, Node)],
     fallback: &Option<Box<Node>>,
     bound: &BTreeSet<String>,
-    result: &mut BTreeSet<String>,
+    visit: &mut impl FnMut(&str, Span),
 ) {
-    free_names_all(scrutinees, bound, result);
+    walk_free_all(scrutinees, bound, visit);
     for (patterns, body) in arms {
         let mut bound = bound.clone();
         for pattern in patterns {
             bind(pattern, &mut bound);
         }
-        free_names(body, &bound, result);
+        walk_free(body, &bound, visit);
     }
     if let Some(body) = fallback {
-        free_names(body, bound, result);
+        walk_free(body, bound, visit);
     }
 }
 
