@@ -845,8 +845,14 @@ impl Resolver<'_> {
         }
     }
 
+    /// 自由な参照だけを操作の名前へ付け替える。ファイルの隔離は自由な参照を
+    /// `fileN$名前` にして、束縛（仮引数・`as`・handler の値引数）は裸の名前の
+    /// まま残す。裸の名前まで付け替えると、名前空間の中では `ask` が `box$ask`
+    /// になり、値引数が操作の呼び出しになる。
     fn operation(&mut self, name: &mut String, directory: &[String]) {
-        let bare = file_value(name).unwrap_or(name.as_str());
+        let Some(bare) = file_value(name) else {
+            return;
+        };
         if self.prelude_operations.contains(bare) {
             *name = bare.to_owned();
         } else if self

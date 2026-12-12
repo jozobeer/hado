@@ -353,3 +353,42 @@ fn annotated_argument_rejects_mismatched_effect_arguments() {
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("error[E305]"), "{diagnostic}");
 }
+
+/// 名前空間の中で、操作と同じ綴りの束縛は操作に付け替わらない。
+/// `run` の値引数、`inc` のラムダ、`add` の仮引数はどれも `ask` で、
+/// 40 + 11 + 2 = 53。付け替えると値引数は外側の操作になり、仮引数は E505 になる。
+#[test]
+fn namespace_operation_does_not_capture_a_same_named_binding() {
+    let case = Case::new();
+    case.write(
+        "box/ops.hd",
+        r#"effect Ask
+once ask: Int
+handler Ask as Fixed(ask: Int)
+once ask => ask
+module Box
+def run (n: Int): Int
+def inc (n: Int): Int
+def add (ask: Int): Int
+/module
+implement Box as Box
+def run n => with Fixed(n) -> ask
+def inc n => fn(ask => ask + 1) n
+def add ask => ask + 1
+/implement
+"#,
+    );
+    case.write(
+        "main.hd",
+        "def main = Int.to_string (box::Box.run 40 + box::Box.inc 10 + box::Box.add 1)\n",
+    );
+    let output = case.command("run", "main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"53\n");
+    assert!(output.stderr.is_empty());
+}
