@@ -673,22 +673,58 @@ fn identical_bool_fix(node: &Node, then: &Node, els: &Node, walk: &Walk<'_>) -> 
     })
 }
 
-/// §40: a plain binding that discards a pure value is redundant; the binding
-/// disappears and the body stays. Only a bare name or a literal is provably
-/// effect-free (E506 fires for effectful discards too, so anything else is left
-/// for the author to rewrite as `e ->`).
+/// 破棄しても効果が落ちない綴りか。
+fn pure_discard_text(text: &str, bound: &[String]) -> bool {
+    quoted_literal(text)
+        || number_literal(text)
+        || bool_literal(text)
+        || locally_bound_name(text, bound)
+}
+
+fn quoted_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'
+}
+
+fn number_literal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn bool_literal(text: &str) -> bool {
+    text == "true" || text == "false"
+}
+
+fn locally_bound_name(text: &str, bound: &[String]) -> bool {
+    local_value_name(text) && bound.iter().any(|name| name == text)
+}
+
+fn local_value_name(text: &str) -> bool {
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// §40: 純粋値の `e as _ ->` は束縛を消して本体を残す。
+/// 文字列・整数・`true`/`false` は値そのものなので消してよい。
+/// 裸の名前は、仮引数・`as`・pattern で束縛されているときだけ消す。
+/// 束縛されていない名前は、引数のない効果操作（`cwd`・`read_stdin`）や
+/// 値定義の参照で、参照するたびに本体の効果が走る。消すと効果が落ちる。
 fn discard_plain_let_fix(
     node: &Node,
     pat: &Pattern,
     value: &Node,
     body: &Node,
     canonical: &str,
-    source: &str,
-    lines: &LineMap,
+    walk: &Walk<'_>,
+    bound: &[String],
 ) -> Option<Fix> {
     if !matches!(pat.kind, PatternKind::Underscore) {
         return None;
     }
+    let Walk { source, lines, .. } = *walk;
     let start = lines.offset(source, node.span);
     let value_start = lines.offset(source, value.span);
     let end = lines.offset(source, body.span);
@@ -697,9 +733,7 @@ fn discard_plain_let_fix(
     }
     // 後置では値の後ろに ` as _ -> ` が続く。値そのものの綴りだけを見る。
     let text = source[value_start..lines.end_offset(source, value.span)].trim();
-    let bare_name = !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_');
-    let literal = text.len() >= 2 && text.starts_with('"') && text.ends_with('"');
-    if !bare_name && !literal {
+    if !pure_discard_text(text, bound) {
         return None;
     }
     if source[start..end].contains("//") {
@@ -1017,7 +1051,10 @@ fn def_at(items: &[Item], span: Span) -> Option<&parser::Def> {
 // --- E510 / E516: 書かれた List 形 ---
 
 fn walk_item(item: &Item, walk: &Walk<'_>, found: &mut Vec<Fix>) {
-    let mut found = Found { fixes: found };
+    let mut found = Found {
+        fixes: found,
+        bound: Vec::new(),
+    };
     walk_item_in(item, walk, &mut found);
 }
 
@@ -1042,9 +1079,12 @@ fn walk_item_in(item: &Item, walk: &Walk<'_>, found: &mut Found<'_>) {
                     found.push(repropagate_fix(body, Tail::If, None, walk));
                     walk_node(body, walk, found);
                 }
-                DefKind::Function { body, .. } => {
-                    walk_def_function(def, body, arms, walk, found);
-                    walk_node(body, walk, found);
+                DefKind::Function { params, body, .. } => {
+                    let names = params.iter().map(|param| param.name.clone());
+                    found.with_bound(names, |found| {
+                        walk_def_function(def, body, arms, walk, found);
+                        walk_node(body, walk, found);
+                    });
                 }
             }
         }
@@ -1538,6 +1578,9 @@ struct Walk<'a> {
 /// 見つかった修正の集積先。`Walk` は不変だが、こちらは走査のあいだ書き換わる。
 struct Found<'a> {
     fixes: &'a mut Vec<Fix>,
+    /// いまの式から見える局所の束縛。仮引数・`as`・pattern。
+    /// ここに無い名前は効果操作か値定義であり、参照が効果を起こし得る。
+    bound: Vec<String>,
 }
 
 impl Found<'_> {
@@ -1547,6 +1590,19 @@ impl Found<'_> {
         if let Some(fix) = fix {
             self.fixes.push(fix);
         }
+    }
+
+    /// `names` を束縛に足して `body` を歩き、終わったら足した分だけ外す。
+    fn with_bound(
+        &mut self,
+        names: impl IntoIterator<Item = String>,
+        body: impl FnOnce(&mut Self),
+    ) {
+        let mark = self.bound.len();
+        self.bound
+            .extend(names.into_iter().filter(|name| name != "_"));
+        body(self);
+        self.bound.truncate(mark);
     }
 }
 
@@ -1565,8 +1621,8 @@ fn walk_let(
         value,
         body,
         "（束縛を削除）",
-        walk.source,
-        walk.lines,
+        walk,
+        &found.bound,
     ));
     found.push(identity_let_fix(
         node,
@@ -1592,26 +1648,98 @@ fn walk_let(
     }
 }
 
+/// `as` の値はパターンの束縛より外のスコープで見る。本体だけがその束縛を見る。
+fn walk_let_in_scope(
+    node: &Node,
+    pat: &Pattern,
+    value: &Node,
+    body: &Node,
+    walk: &Walk<'_>,
+    found: &mut Found<'_>,
+) {
+    walk_let(node, pat, value, body, walk, found);
+    walk_node(value, walk, found);
+    let names = crate::names::bound_names(pat);
+    found.with_bound(names, |found| walk_node(body, walk, found));
+}
+
+fn walk_let_q_in_scope(
+    pat: &Pattern,
+    value: &Node,
+    body: &Node,
+    walk: &Walk<'_>,
+    found: &mut Found<'_>,
+) {
+    walk_let_q(pat, walk, found);
+    walk_node(value, walk, found);
+    let names = crate::names::bound_names(pat);
+    found.with_bound(names, |found| walk_node(body, walk, found));
+}
+
+fn walk_fn_in_scope(params: &[parser::Param], body: &Node, walk: &Walk<'_>, found: &mut Found<'_>) {
+    let names = params.iter().map(|param| param.name.clone());
+    found.with_bound(names, |found| {
+        walk_fn(params, body, walk, found);
+        walk_node(body, walk, found);
+    });
+}
+
+fn walk_pattern_branch_in_scope(
+    node: &Node,
+    scrutinees: &[Node],
+    arms: &[(Vec<Pattern>, Node)],
+    fallback: &Option<Box<Node>>,
+    walk: &Walk<'_>,
+    found: &mut Found<'_>,
+) {
+    walk_pattern_branch(node, arms, fallback.as_deref(), walk, found);
+    for scrutinee in scrutinees {
+        walk_node(scrutinee, walk, found);
+    }
+    for (patterns, body) in arms {
+        let names: Vec<String> = patterns
+            .iter()
+            .flat_map(crate::names::bound_names)
+            .collect();
+        found.with_bound(names, |found| walk_node(body, walk, found));
+    }
+    if let Some(body) = fallback {
+        walk_node(body, walk, found);
+    }
+}
+
 fn walk_node(node: &Node, walk: &Walk<'_>, found: &mut Found<'_>) {
     match &node.kind {
         NodeKind::Name(name) if name == "Nil" => walk_written_nil(node, walk, found),
         NodeKind::Call(callee, _) | NodeKind::Apply(callee, _) => {
             walk_written_cons(callee, node, walk, found)
         }
-        NodeKind::Let {
-            pat, value, body, ..
-        } => walk_let(node, pat, value, body, walk, found),
-        NodeKind::LetQ { pat, .. } => walk_let_q(pat, walk, found),
+        NodeKind::Let { pat, value, body } => {
+            walk_let_in_scope(node, pat, value, body, walk, found);
+            return;
+        }
+        NodeKind::LetQ { pat, value, body } => {
+            walk_let_q_in_scope(pat, value, body, walk, found);
+            return;
+        }
         NodeKind::BoolBranch { cond, then, els } => {
             walk_bool_branch(node, cond, then, els, walk, found)
         }
         NodeKind::CondBranch { arms, fallback, .. } => {
             walk_cond_branch(node, arms, fallback, walk, found)
         }
-        NodeKind::PatternBranch { arms, fallback, .. } => {
-            walk_pattern_branch(node, arms, fallback.as_deref(), walk, found)
+        NodeKind::PatternBranch {
+            scrutinees,
+            arms,
+            fallback,
+        } => {
+            walk_pattern_branch_in_scope(node, scrutinees, arms, fallback, walk, found);
+            return;
         }
-        NodeKind::Fn { params, body } => walk_fn(params, body, walk, found),
+        NodeKind::Fn { params, body } => {
+            walk_fn_in_scope(params, body, walk, found);
+            return;
+        }
         _ => {}
     }
     walk_children(node, walk, found);
@@ -1965,5 +2093,66 @@ impl TokenIndex {
 
     fn position(&self, span: Span) -> Option<usize> {
         self.by_span.get(&(span.line, span.col)).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fix_at, fixes};
+
+    fn offers_e506(source: &str) -> bool {
+        fixes(source).iter().any(|fix| fix.code == "E506")
+    }
+
+    #[test]
+    fn e506_removes_a_parameter() {
+        let source = "def f x => x as _ ->\n  x\ndef main = f 2\n";
+        assert!(offers_e506(source));
+    }
+
+    #[test]
+    fn e506_removes_a_string_and_an_integer() {
+        assert!(offers_e506("def main =\n  \"hi\" as _ ->\n  0\n"));
+        assert!(offers_e506("def main =\n  1 as _ ->\n  0\n"));
+    }
+
+    #[test]
+    fn e506_keeps_a_zero_argument_operation() {
+        // `cwd` は参照しただけで Io を起こす。束縛を消すと効果が落ちる。
+        let source = "def main =\n  cwd as _ ->\n  0\n";
+        assert!(!offers_e506(source));
+        let Err(error) = crate::check_source(source, "fix") else {
+            panic!("operation discard is rejected");
+        };
+        assert_eq!(error.code.as_deref(), Some("E506"));
+        assert!(fix_at(source, "E506", error.line, error.col).is_none());
+    }
+
+    #[test]
+    fn e506_keeps_a_value_definition() {
+        // 値定義は参照のたびに本体を走らせる。`step` を消すと `cwd` が走らない。
+        let source = "def step = cwd\ndef main =\n  step as _ ->\n  0\n";
+        assert!(!offers_e506(source));
+    }
+
+    #[test]
+    fn e506_removes_a_name_bound_by_let_or_pattern() {
+        assert!(offers_e506("def main =\n  1 as y ->\n  y as _ ->\n  0\n"));
+        assert!(offers_e506(
+            "def f | [head, ..._] => head as _ -> 0 | [] => 0\ndef main = f [1]\n"
+        ));
+    }
+
+    #[test]
+    fn e506_removes_a_local_that_shadows_an_operation() {
+        // 内側の `cwd` は Int の束縛で、操作ではない。
+        let source = "def main =\n  1 as cwd ->\n  cwd as _ ->\n  0\n";
+        assert!(offers_e506(source));
+    }
+
+    #[test]
+    fn e506_keeps_a_call() {
+        let source = "def main =\n  log \"x\" as _ ->\n  0\n";
+        assert!(!offers_e506(source));
     }
 }
