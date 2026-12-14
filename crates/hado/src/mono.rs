@@ -125,9 +125,9 @@ fn same_specialization_result(stored: &Type, requested: &Type) -> bool {
     stored == requested || logical_argument(stored) == logical_argument(requested)
 }
 
-// 呼び出しの形を callee と引数の並びに解く。`|>` は左辺を先頭に足した `Apply`
-// と同じ形にする（`lift_again_arguments` の書き換えと同じ規則）。効果の判定は
-// `Apply` と同じく callee を見るので、`|>` の target も同じ経路に載せる。
+// 呼び出しの形を callee と引数の並びに解く。`|>` は左辺を先頭の引数にした
+// `Apply` と同じ callee を見る。効果の有無は `Apply` と同じ規則で、target も
+// その経路に載せる。評価順は `pipe_expression` が左辺を先に束縛する。
 fn call_parts(
     node: &crate::parser::Node,
 ) -> Option<(&crate::parser::Node, Vec<&crate::parser::Node>)> {
@@ -800,15 +800,9 @@ impl Lowerer {
 
     fn lift_again_arguments(&mut self, node: &crate::parser::Node) -> Option<crate::parser::Node> {
         use crate::parser::NodeKind::*;
+        // `|>` はここで Apply に潰さない。左辺を callee より後ろの引数として ANF
+        // すると、書いてある順と逆に効果が走る（`pipe_expression` が先に束縛する）。
         let mut result = node.clone();
-        if let Pipe(value, target) = &node.kind {
-            let (callee, mut args) = match &target.kind {
-                Apply(callee, args) => (callee.clone(), args.clone()),
-                _ => (target.clone(), Vec::new()),
-            };
-            args.insert(0, *value.clone());
-            result.kind = Apply(callee, args);
-        }
         let children = Self::again_children(&mut result);
         if !children
             .iter()
@@ -933,17 +927,32 @@ impl Lowerer {
         value: &crate::parser::Node,
         target: &crate::parser::Node,
     ) -> Result<Expression, String> {
-        use crate::parser::NodeKind;
-        let mut arguments = vec![self.expression(value)?];
-        let callee = if let NodeKind::Apply(callee, args) = &target.kind {
-            for arg in args {
-                arguments.push(self.expression(arg)?);
-            }
-            callee.as_ref()
-        } else {
-            target
+        use crate::parser::{Node, NodeKind, Pattern, PatternKind};
+        // §7: `|>` の左辺は書いてある順で target より先に評価する。呼び出しの IR は
+        // callee を引数より先に下ろすので、左辺を束縛してから target を Apply にする。
+        // 束縛しないと右の `write_file` が先に走り、左の内容がファイルに残る。
+        let name = format!("$pipe{}", self.next);
+        self.next += 1;
+        let (callee, mut args) = match &target.kind {
+            NodeKind::Apply(callee, args) => (callee.clone(), args.clone()),
+            _ => (Box::new(target.clone()), Vec::new()),
         };
-        self.application(node, callee, arguments)
+        args.insert(
+            0,
+            Node {
+                kind: NodeKind::Name(name.clone()),
+                span: value.span,
+            },
+        );
+        let body = Node {
+            kind: NodeKind::Apply(callee, args),
+            span: node.span,
+        };
+        let pat = Pattern {
+            kind: PatternKind::Name(name),
+            span: value.span,
+        };
+        self.let_expression(&pat, value, &body)
     }
 
     fn field_expression(

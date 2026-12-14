@@ -387,3 +387,60 @@ fn write_file_does_not_truncate_a_path_at_an_embedded_nul() {
     assert_eq!(output.stderr, b"IoFailure\n", "{output:?}");
     assert_eq!(std::fs::read(case.0.join("keep")).unwrap(), b"original");
 }
+
+/// §7: `|>` の左辺は target より先に評価する。callee を先に下ろすと、右の
+/// `write_file` が先に走り、左の書き込みが最終内容になる。
+#[test]
+fn pipe_runs_the_operand_before_an_effectful_target() {
+    let logs = [
+        (
+            "def main =\n  (log \"L\" -> 1) |> (log \"R\" -> fn(x => x))\n",
+            1,
+            "L\nR\n",
+        ),
+        (
+            "def main =\n  (log \"A\" -> 1) |> (log \"B\" -> fn(x => x)) |> (log \"C\" -> fn(x => x))\n",
+            1,
+            "A\nB\nC\n",
+        ),
+        (
+            "def main =\n  (log \"L\" -> 1) |> (log \"G\" -> fn(x, y => x + y)) (log \"B\" -> 2)\n",
+            3,
+            "L\nG\nB\n",
+        ),
+        (
+            "def add x y => x + y\ndef main =\n  (log \"L\" -> 1) |> add (log \"B\" -> 2)\n",
+            3,
+            "L\nB\n",
+        ),
+    ];
+    for (source, code, stdout) in logs {
+        let output = Case::new(source).command(&["run"]);
+        assert_eq!(output.status.code(), Some(code), "{source}\n{output:?}");
+        assert_eq!(output.stdout, stdout.as_bytes(), "{source}");
+        assert!(output.stderr.is_empty(), "{source}\n{output:?}");
+    }
+
+    let case = Case::new(
+        r#"def main =
+  (write_file "out" (Bytes.of_string "LEFT") -> 1) |> (write_file "out" (Bytes.of_string "RIGHT") -> fn(x => x))
+"#,
+    );
+    let built = case.command(&["build"]);
+    assert_eq!(built.status.code(), Some(0), "{built:?}");
+    let output = Command::new(case.0.join("main"))
+        .current_dir(&case.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(std::fs::read(case.0.join("out")).unwrap(), b"RIGHT");
+
+    let output = Case::new(
+        "effect Ask\nagain ask: Int\nhandler Ask as A\nagain ask => resume 1\nreturn value => value\ndef main =\n  with A ->\n  (ask as n -> log \"L\" -> n) |> (ask as m -> log \"R\" -> fn(x => x + m * 0))\n",
+    )
+    .command(&["run"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"L\nR\n", "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

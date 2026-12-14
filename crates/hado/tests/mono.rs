@@ -280,16 +280,16 @@ fn pipe_lowering_supplies_the_first_argument() {
     .unwrap();
     let program =
         hado::mono::lower_program(&ast, &hado::infer::check_ast(&ast, "t").unwrap()).unwrap();
-    let Expression::TailCall { arguments, .. } = program.entry else {
+    // 左辺は callee より先に束縛される。呼び出し自体は末尾のまま。
+    let Expression::Let { value, body, .. } = program.entry else {
+        panic!("pipe operand is bound before the call")
+    };
+    assert_eq!(*value, Expression::Constant(Constant::Int(7)));
+    let Expression::TailCall { arguments, .. } = *body else {
         panic!("direct call")
     };
-    assert_eq!(
-        arguments,
-        vec![
-            Expression::Constant(Constant::Int(7)),
-            Expression::Constant(Constant::Bool(true))
-        ]
-    );
+    assert!(matches!(arguments[0], Expression::Variable { .. }));
+    assert_eq!(arguments[1], Expression::Constant(Constant::Bool(true)));
     assert_eq!(
         program.functions[0].signature.parameters,
         vec![Type::Int, Type::Bool]
