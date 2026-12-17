@@ -201,6 +201,29 @@ fn scheme_expected(ty: &Type) -> Type {
     }
 }
 
+// handler があると結果を `$Outcome` で包むので、最初の単一化には期待する結果型を
+// 渡さない（成功型と `$Outcome` が食い違う）。効果付きの値
+// （`def get_x = log "x" -> None`、`def get_f = log "c" -> fn(x => x)`）は
+// 結果の型変数が呼び出し位置でしか決まらない。期待を渡さないとその変数が残り、
+// `unresolved return type` で落ちる。解けなかったときだけ、成功型でやり直す。
+fn guided_specialization(
+    scheme: &crate::types::Scheme,
+    logical: &[Type],
+    expected_result: Option<&Type>,
+    outcome: bool,
+) -> Result<Signature, String> {
+    let stripped = expected_result.map(logical_argument);
+    let unguided =
+        Signature::specialize_result(scheme, logical, stripped.as_ref().filter(|_| !outcome));
+    if !outcome || unguided.is_ok() {
+        return unguided;
+    }
+    match Signature::specialize_result(scheme, logical, stripped.as_ref()) {
+        Ok(signature) => Ok(signature),
+        Err(_) => unguided,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Int(i64),
@@ -800,6 +823,9 @@ impl Lowerer {
 
     fn lift_again_arguments(&mut self, node: &crate::parser::Node) -> Option<crate::parser::Node> {
         use crate::parser::NodeKind::*;
+        // パイプは左辺が先なので、呼び出しへ潰したあとの callee（右辺）を引数より
+        // 前には出さない。書いた呼び出しの callee だけ、効果付きの値なら先に束縛する。
+        let bind_effectful_value = matches!(node.kind, Apply(..) | Call(..));
         let mut result = node.clone();
         if let Pipe(value, target) = &node.kind {
             let (callee, mut args) = match &target.kind {
@@ -809,7 +835,7 @@ impl Lowerer {
             args.insert(0, *value.clone());
             result.kind = Apply(callee, args);
         }
-        let children = Self::again_children(&mut result);
+        let children = self.again_children(&mut result, bind_effectful_value);
         if !children
             .iter()
             .any(|child| self.contains_again(child) || self.contains_handled_call(child))
@@ -843,8 +869,52 @@ impl Lowerer {
         Some(result)
     }
 
+    // 名前と module 修飾は直接呼び出しのままにする。効果付きの値だけ、評価そのものが
+    // 効果を起こすので引数より前に束縛する。`|>` の右辺はここに来ない。
+    fn binds_before_arguments(
+        &self,
+        callee: &crate::parser::Node,
+        bind_effectful_value: bool,
+    ) -> bool {
+        use crate::parser::NodeKind;
+        match &callee.kind {
+            NodeKind::Name(_) | NodeKind::Field(..) => {
+                bind_effectful_value && self.effectful_value_callee(callee)
+            }
+            _ => true,
+        }
+    }
+
+    fn effectful_value_callee(&self, callee: &crate::parser::Node) -> bool {
+        use crate::parser::NodeKind;
+        match &callee.kind {
+            NodeKind::Name(name) => self.effectful_value_reference(name),
+            NodeKind::Field(base, member) => self.effectful_field_callee(base, &member.name),
+            _ => false,
+        }
+    }
+
+    fn effectful_field_callee(&self, base: &crate::parser::Node, member: &str) -> bool {
+        if let crate::parser::NodeKind::Name(module) = &base.kind {
+            let qualified = format!("{module}.{member}");
+            if self.effectful_value_reference(&qualified) {
+                return true;
+            }
+        }
+        self.contains_handled_call(base) || self.contains_again(base)
+    }
+
+    fn effectful_value_reference(&self, name: &str) -> bool {
+        let resolved = self.resolve_definition(name);
+        self.is_value_definition(&resolved) && self.name_carries_effects(name)
+    }
+
     /// ANF で `let` に載せる子を選ぶ。載せないノードは空を返す。
-    fn again_children(result: &mut crate::parser::Node) -> Vec<&mut crate::parser::Node> {
+    fn again_children<'a>(
+        &self,
+        result: &'a mut crate::parser::Node,
+        bind_effectful_value: bool,
+    ) -> Vec<&'a mut crate::parser::Node> {
         use crate::parser::{BinOp, NodeKind::*};
         match &mut result.kind {
             Apply(callee, args) | Call(callee, args) => {
@@ -852,8 +922,11 @@ impl Lowerer {
                 // 引数だけ ANF すると、呼び出し側が `$Outcome` を閉包として呼んで落ちる。
                 // `List.length` のような module 修飾は `Field` なので、名前と同じく
                 // `direct_call` に載せる。複合の callee（適用・分岐）だけ外す。
+                // 効果付きの値（`def get_f = log "c" -> fn(x => x + 1)`）を callee に
+                // すると、名前のままでは `$Outcome` を閉包として呼び、引数の効果が
+                // 値より先に走る。その値だけ引数より前に束縛する。
                 let mut children = Vec::new();
-                if !matches!(callee.kind, Name(_) | Field(..)) {
+                if self.binds_before_arguments(callee, bind_effectful_value) {
                     children.push(callee.as_mut());
                 }
                 children.extend(args.iter_mut());
@@ -5907,14 +5980,7 @@ impl Lowerer {
         // 引数など）はこちらから取る。期待する結果型も本体が実際の型で下ろれて
         // いるので、論理型に戻してから単一化する。
         let logical: Vec<Type> = types.iter().map(logical_argument).collect();
-        let inferred = Signature::specialize_result(
-            &scheme,
-            &logical,
-            expected_result
-                .filter(|_| !outcome)
-                .map(logical_argument)
-                .as_ref(),
-        )?;
+        let inferred = guided_specialization(&scheme, &logical, expected_result, outcome)?;
         // 本体も引数の実際の型で下ろす。scheme が関数型を書いた位置は、本体が
         // outcome をほどいて伝播させるので、単一化にはその結果型だけ `$Outcome`
         // を外した成功型を使う（`mixed_argument`）。引数の型とデータの型引数は

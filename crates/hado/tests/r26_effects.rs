@@ -907,6 +907,91 @@ fn effectful_top_level_value_is_lifted_in_argument_position() {
     assert!(output.stderr.is_empty());
 }
 
+fn catching(body: &str) -> String {
+    format!("handler Error as Catch\nabort raise _ => 0\nreturn value => value\n{body}")
+}
+
+fn run_built(case: &Case) -> Output {
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = Command::new(case.0.join("main"))
+        .current_dir(&case.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    output
+}
+
+#[test]
+fn effectful_polymorphic_value_specializes_at_its_use() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        &catching("def get_x = log \"X\" -> None\ndef main =\n  with Catch ->\n  if get_x | Some(n) => n | 7\n"),
+    );
+    assert_eq!(run_built(&case).stdout, b"X\n7\n");
+}
+
+#[test]
+fn effectful_value_callee_runs_before_its_argument() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        &catching(
+            "def get_f = log \"CALLEE\" -> fn(x => x)\ndef main =\n  with Catch ->\n  get_f (log \"ARG\" -> 41)\n",
+        ),
+    );
+    assert_eq!(run_built(&case).stdout, b"CALLEE\nARG\n41\n");
+}
+
+#[test]
+fn effectful_value_callee_keeps_the_later_write() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        &catching(
+            "def get_f = write_file \"out.txt\" (Bytes.of_string \"CALLEE\") -> fn(x => x + 1)\ndef main =\n  with Catch ->\n  get_f (write_file \"out.txt\" (Bytes.of_string \"ARG\") -> 1)\n",
+        ),
+    );
+    assert_eq!(run_built(&case).stdout, b"2\n");
+    assert_eq!(std::fs::read(case.0.join("out.txt")).unwrap(), b"ARG");
+}
+
+#[test]
+fn effectful_record_field_runs_before_the_argument() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        &catching(
+            "type Box = { f: Fn(Int => Int) }\ndef get_box = log \"BOX\" -> { f = fn(x => x + 1) }\ndef main =\n  with Catch ->\n  get_box.f (log \"ARG\" -> 1)\n",
+        ),
+    );
+    assert_eq!(run_built(&case).stdout, b"BOX\nARG\n2\n");
+}
+
+#[test]
+fn piped_effectful_value_still_runs_the_operand_first() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        &catching(
+            "def get_f = log \"RIGHT\" -> fn(x => x + 1)\ndef main =\n  with Catch ->\n  (log \"LEFT\" -> 1) |> get_f\n",
+        ),
+    );
+    assert_eq!(run_built(&case).stdout, b"LEFT\nRIGHT\n2\n");
+}
+
 #[test]
 fn effectful_callback_reaches_the_handler_through_prelude_folds() {
     let cases: [(&str, &str); 4] = [
