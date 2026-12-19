@@ -2555,3 +2555,78 @@ fn escaped_with_closure_is_handled_by_the_caller() {
     assert_eq!(output.stdout, b"outer\n");
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn escaped_with_closure_bound_outside_still_runs() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef main =\n  make as f ->\n  Int.to_string (f 2)\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"4\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn escaped_with_closure_bound_then_handled_by_the_caller() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Outer\nabort raise _ => \"outer\"\nreturn value => value\nhandler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef main =\n  make as f ->\n  with Outer ->\n  f 0 as n ->\n  Int.to_string n\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"outer\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn escaped_with_closure_passed_to_a_pure_caller() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef run (f: Fn(Int => Int {Error})) => f 2\ndef main = Int.to_string (run make)\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"4\n");
+    assert!(output.stderr.is_empty());
+}
