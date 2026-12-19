@@ -887,7 +887,7 @@ impl Lowerer {
         if let Some(normalized) = self.lift_again_arguments(node) {
             return self.expression(&normalized);
         }
-        match &node.kind {
+        let value = match &node.kind {
             NodeKind::Pipe(value, target) => self.pipe_expression(node, value, target),
             NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
                 let arguments = args
@@ -924,7 +924,8 @@ impl Lowerer {
             NodeKind::Neg(value) => self.unary_expression(UnaryOp::Negate, value),
             NodeKind::Not(value) => self.unary_expression(UnaryOp::Not, value),
             _ => self.literal_expression(node),
-        }
+        }?;
+        self.unpack_unhandled_outcome(value)
     }
 
     fn pipe_expression(
@@ -1218,6 +1219,73 @@ impl Lowerer {
             signature,
             captures: vec![value],
         })
+    }
+
+    // handler の下で作った効果付き閉包は `$Outcome` を返す。呼ぶ位置に
+    // handler が無ければ、成功値を取り出し、失敗は abort する。閉包のまま
+    // ほどくと、後から載せた handler が `$Fail` を見られない。
+    fn unpack_unhandled_outcome(&mut self, value: Expression) -> Result<Expression, String> {
+        if self.stack_needs_outcome() || !is_outcome(&value.ty()) {
+            return Ok(value);
+        }
+        let (success, _, _) = outcome_parts(&value.ty())?;
+        self.unpack_outcome_value(value, &success)
+    }
+
+    fn unpack_outcome_value(
+        &mut self,
+        value: Expression,
+        success: &Type,
+    ) -> Result<Expression, String> {
+        let ty = value.ty();
+        let id = self.next;
+        self.next += 1;
+        let variable = Expression::Variable { id, ty: ty.clone() };
+        let done = project(&variable, DONE, 0, success.clone());
+        let mut arms = vec![(DONE.into(), done)];
+        for constructor in self.outcome_constructors("$Fail#") {
+            let payload_ty = self.outcome_payload(&constructor)?;
+            let payload = project(&variable, &constructor, 0, payload_ty.clone());
+            arms.push((
+                constructor,
+                self.abort_unhandled_payload(payload, success.clone())?,
+            ));
+        }
+        Ok(Expression::Let {
+            id,
+            value: Box::new(value),
+            body: Box::new(Expression::Switch {
+                value: Box::new(variable),
+                arms,
+                fallback: Some(Box::new(Expression::Unreachable {
+                    result: success.clone(),
+                })),
+                result: success.clone(),
+            }),
+        })
+    }
+
+    fn outcome_constructors(&self, prefix: &str) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .operation_types
+            .keys()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn abort_unhandled_payload(
+        &mut self,
+        payload: Expression,
+        result: Type,
+    ) -> Result<Expression, String> {
+        if payload.ty() == Type::Data("Exception".into(), vec![]) {
+            self.abort_raise_with("raise", vec![payload], result)
+        } else {
+            self.abort_raise_with("unhandled abort", vec![], result)
+        }
     }
 
     fn name_expression(
