@@ -887,7 +887,7 @@ impl Lowerer {
         if let Some(normalized) = self.lift_again_arguments(node) {
             return self.expression(&normalized);
         }
-        match &node.kind {
+        let value = match &node.kind {
             NodeKind::Pipe(value, target) => self.pipe_expression(node, value, target),
             NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
                 let arguments = args
@@ -924,7 +924,8 @@ impl Lowerer {
             NodeKind::Neg(value) => self.unary_expression(UnaryOp::Negate, value),
             NodeKind::Not(value) => self.unary_expression(UnaryOp::Not, value),
             _ => self.literal_expression(node),
-        }
+        }?;
+        self.unpack_unhandled_outcome(value)
     }
 
     fn pipe_expression(
@@ -1220,117 +1221,15 @@ impl Lowerer {
         })
     }
 
-    // handler の下で作った効果付き閉包は `$Outcome` を返す。`with` の外では
-    // 呼び出し側の handler か、handler が無ければ成功値そのものに揃える。
-    fn unwrap_outcome_closure(
-        &mut self,
-        value: Expression,
-        expected: &Type,
-    ) -> Result<Expression, String> {
-        let Type::Closure(parameters, expected_result) = expected else {
-            return Ok(value);
-        };
-        let value_ty = value.ty();
-        let Type::Closure(_, value_result) = &value_ty else {
-            return Ok(value);
-        };
-        let (success, _, _) = outcome_parts(value_result)?;
-        if success != **expected_result {
+    // handler の下で作った効果付き閉包は `$Outcome` を返す。呼ぶ位置に
+    // handler が無ければ、成功値を取り出し、失敗は abort する。閉包のまま
+    // ほどくと、後から載せた handler が `$Fail` を見られない。
+    fn unpack_unhandled_outcome(&mut self, value: Expression) -> Result<Expression, String> {
+        if self.stack_needs_outcome() || !is_outcome(&value.ty()) {
             return Ok(value);
         }
-        let capture = self.next;
-        self.next += 1;
-        let (ids, arguments) = self.closure_argument_vars(parameters);
-        let call = Expression::CallClosure {
-            closure: Box::new(Expression::Variable {
-                id: capture,
-                ty: value_ty.clone(),
-            }),
-            arguments,
-            result: (**value_result).clone(),
-        };
-        let body = self
-            .unpack_outcome_value(call, &success)?
-            .in_tail_position();
-        self.finish_closure_wrapper(capture, value, ids, success, body)
-    }
-
-    fn retag_outcome_closure(
-        &mut self,
-        value: Expression,
-        expected: &Type,
-    ) -> Result<Expression, String> {
-        let Type::Closure(parameters, outcome) = expected else {
-            return Ok(value);
-        };
-        let value_ty = value.ty();
-        let Type::Closure(_, value_result) = &value_ty else {
-            return Ok(value);
-        };
-        if !is_outcome(value_result) {
-            return Ok(value);
-        }
-        let capture = self.next;
-        self.next += 1;
-        let (ids, arguments) = self.closure_argument_vars(parameters);
-        let call = Expression::CallClosure {
-            closure: Box::new(Expression::Variable {
-                id: capture,
-                ty: value_ty.clone(),
-            }),
-            arguments,
-            result: (**value_result).clone(),
-        };
-        let body = self.retag_outcome_value(call, outcome)?.in_tail_position();
-        self.finish_closure_wrapper(capture, value, ids, (**outcome).clone(), body)
-    }
-
-    fn closure_argument_vars(&mut self, parameters: &[Type]) -> (Vec<usize>, Vec<Expression>) {
-        let mut ids = Vec::with_capacity(parameters.len());
-        let mut arguments = Vec::with_capacity(parameters.len());
-        for parameter in parameters {
-            let id = self.next;
-            self.next += 1;
-            ids.push(id);
-            arguments.push(Expression::Variable {
-                id,
-                ty: parameter.clone(),
-            });
-        }
-        (ids, arguments)
-    }
-
-    fn finish_closure_wrapper(
-        &mut self,
-        capture: usize,
-        value: Expression,
-        parameters: Vec<usize>,
-        result: Type,
-        body: Expression,
-    ) -> Result<Expression, String> {
-        let value_ty = value.ty();
-        let Type::Closure(parameter_types, _) = &value_ty else {
-            return Err("expected closure".into());
-        };
-        let id = FunctionId(self.next_function);
-        self.next_function += 1;
-        let signature = Signature {
-            parameters: parameter_types.clone(),
-            result,
-        };
-        self.functions.push(Function {
-            id,
-            name: format!("realign_{}", id.0),
-            signature: signature.clone(),
-            parameters,
-            captures: vec![(capture, value_ty)],
-            body,
-        });
-        Ok(Expression::MakeClosure {
-            function: id,
-            signature,
-            captures: vec![value],
-        })
+        let (success, _, _) = outcome_parts(&value.ty())?;
+        self.unpack_outcome_value(value, &success)
     }
 
     fn unpack_outcome_value(
@@ -1362,73 +1261,6 @@ impl Lowerer {
                     result: success.clone(),
                 })),
                 result: success.clone(),
-            }),
-        })
-    }
-
-    fn retag_outcome_value(
-        &mut self,
-        value: Expression,
-        outcome: &Type,
-    ) -> Result<Expression, String> {
-        let incoming = value.ty();
-        if incoming == *outcome {
-            return Ok(value);
-        }
-        let (success, _, _) = outcome_parts(outcome)?;
-        let id = self.next;
-        self.next += 1;
-        let variable = Expression::Variable {
-            id,
-            ty: incoming.clone(),
-        };
-        let mut arms = vec![(
-            DONE.into(),
-            self.done(project(&variable, DONE, 0, success), outcome)?,
-        )];
-        for constructor in self.outcome_constructors("$Fail#") {
-            let payload_ty = self.outcome_payload(&constructor)?;
-            arms.push((
-                constructor.clone(),
-                Expression::Construct {
-                    constructor: constructor.clone(),
-                    fields: vec![project(&variable, &constructor, 0, payload_ty)],
-                    result: outcome.clone(),
-                },
-            ));
-        }
-        for constructor in self.outcome_constructors("$Yield#") {
-            let payload_ty = self.outcome_payload(&constructor)?;
-            let resume = self
-                .operation_types
-                .get(&constructor)
-                .map(|signature| signature.result.clone())
-                .unwrap_or(Type::Void);
-            arms.push((
-                constructor.clone(),
-                Expression::Construct {
-                    constructor: constructor.clone(),
-                    fields: vec![
-                        project(&variable, &constructor, 0, payload_ty),
-                        project(
-                            &variable,
-                            &constructor,
-                            1,
-                            Type::Closure(vec![resume], Box::new(incoming.clone())),
-                        ),
-                    ],
-                    result: outcome.clone(),
-                },
-            ));
-        }
-        Ok(Expression::Let {
-            id,
-            value: Box::new(value),
-            body: Box::new(Expression::Switch {
-                value: Box::new(variable),
-                arms,
-                fallback: None,
-                result: outcome.clone(),
             }),
         })
     }
@@ -3719,71 +3551,6 @@ impl Lowerer {
                 value: Box::new(argument),
                 body: Box::new(value),
             };
-        }
-        // `with H -> fn(...)` は閉包を作るだけで、本体の効果はまだ起きない。
-        // 閉包の単相化は `with` の中の handler で行うので、結果が `$Outcome` の
-        // まま外へ出ると、呼び出し側の成功型と食い違って `Mismatch` になる。
-        self.realign_with_closure(node, value)
-    }
-
-    fn realign_with_closure(
-        &mut self,
-        node: &crate::parser::Node,
-        value: Expression,
-    ) -> Result<Expression, String> {
-        match value {
-            Expression::Let {
-                id,
-                value: bound,
-                body,
-            } => {
-                let body = self.realign_with_closure(node, *body)?;
-                Ok(Expression::Let {
-                    id,
-                    value: bound,
-                    body: Box::new(body),
-                })
-            }
-            other => {
-                let Some(expected) = self.with_result_type(node) else {
-                    return Ok(other);
-                };
-                self.realign_closure_expr(other, &expected)
-            }
-        }
-    }
-
-    fn with_result_type(&self, node: &crate::parser::Node) -> Option<Type> {
-        let inferred = self
-            .composite_types
-            .get(&node.span)
-            .or_else(|| self.value_types.get(&node.span))?;
-        self.actual_type(&self.specialization.resolve(inferred))
-            .ok()
-    }
-
-    fn realign_closure_expr(
-        &mut self,
-        value: Expression,
-        expected: &Type,
-    ) -> Result<Expression, String> {
-        let Type::Closure(expected_parameters, expected_result) = expected else {
-            return Ok(value);
-        };
-        let Type::Closure(parameters, result) = value.ty() else {
-            return Ok(value);
-        };
-        if parameters != *expected_parameters || *result == **expected_result {
-            return Ok(value);
-        }
-        if is_outcome(&result) && !is_outcome(expected_result) {
-            return self.unwrap_outcome_closure(value, expected);
-        }
-        if is_outcome(&result) && is_outcome(expected_result) {
-            return self.retag_outcome_closure(value, expected);
-        }
-        if !is_outcome(&result) && is_outcome(expected_result) {
-            return self.wrap_pure_closure(value, expected);
         }
         Ok(value)
     }
