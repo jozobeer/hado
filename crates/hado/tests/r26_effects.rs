@@ -2483,3 +2483,75 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn closure_created_under_with_runs_outside_the_handler() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef main = Int.to_string (make 2)\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"4\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn escaped_with_closure_still_raises_outside_the_handler() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef main = make 0\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = Command::new(case.0.join("main")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "DivisionByZero"
+    );
+}
+
+#[test]
+fn escaped_with_closure_is_handled_by_the_caller() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Outer\nabort raise _ => \"outer\"\nreturn value => value\nhandler Error as Inner\nabort raise _ => fn(_ => 0)\nreturn value => value\ndef make = with Inner -> fn(x => 8 / x)\ndef main =\n  with Outer ->\n  make 0 as n ->\n  Int.to_string n\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"outer\n");
+    assert!(output.stderr.is_empty());
+}
