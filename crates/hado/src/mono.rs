@@ -534,6 +534,9 @@ struct Lowerer {
     /// 差し替え中は内側を再適用せず、外側の snapshot を使う。
     with_type_installs: usize,
     operations: std::collections::HashMap<String, crate::parser::OpKind>,
+    /// `abort` / `again` を持つ効果。handler が無くても閉包は失敗を `$Outcome` で返す。
+    propagation_effects: std::collections::HashSet<String>,
+    reanswer_functions: Vec<(Type, Type, FunctionId)>,
     default_operations: std::collections::HashMap<String, String>,
     handlers: std::collections::HashMap<String, crate::parser::HandlerDecl>,
     handler_stack: Vec<crate::parser::HandlerDecl>,
@@ -689,7 +692,9 @@ impl Lowerer {
                 return true;
             }
         }
-        if self.is_abort_node(node) && self.handler_for_node(node).is_some() {
+        if self.is_abort_node(node)
+            && (self.handler_for_node(node).is_some() || self.context_answer.is_some())
+        {
             return true;
         }
         // `|>` の target も `Apply` と同じ callee として見る。書いた形が違うだけで
@@ -712,20 +717,20 @@ impl Lowerer {
                 _,
                 _
             )
-        ) && self.handler_for("raise").is_some()
+        ) && (self.handler_for("raise").is_some() || self.context_answer.is_some())
     }
 
     fn name_carries_effects(&self, name: &str) -> bool {
         // 処理中の once 操作でも、handler の腕が効果を運ぶなら outcome になる。
         if !self.scope.contains_key(name)
-            && self.stack_needs_outcome()
+            && self.needs_outcome()
             && self.once_arm_carries_effects(name)
         {
             return true;
         }
         if !self.scope.contains_key(name)
             && self.handler_for(name).is_none()
-            && self.stack_needs_outcome()
+            && self.needs_outcome()
         {
             if self.default_operation_carries_effects(name) {
                 return true;
@@ -748,7 +753,7 @@ impl Lowerer {
         callee: &crate::parser::Node,
         arguments: &[&crate::parser::Node],
     ) -> bool {
-        if self.stack_needs_outcome() && self.callee_is_outcome_closure(callee) {
+        if self.needs_outcome() && self.callee_is_outcome_closure(callee) {
             return true;
         }
         let name = match &callee.kind {
@@ -767,7 +772,7 @@ impl Lowerer {
 
         // 効果を持つ閉包を引数に取る定義呼び出しは、callee の本体がその
         // 閉包を呼ぶので、outcome を呼び出し側の継続に載せる。
-        if self.stack_needs_outcome()
+        if self.needs_outcome()
             && name
                 .as_deref()
                 .is_some_and(|name| self.is_effectful_callee(name))
@@ -781,7 +786,7 @@ impl Lowerer {
     }
 
     fn called_scheme_carries_effects(&self, name: Option<&str>) -> bool {
-        self.stack_needs_outcome()
+        self.needs_outcome()
             && name.is_some_and(|name| {
                 self.schemes
                     .get(&self.resolve_definition(name))
@@ -887,7 +892,7 @@ impl Lowerer {
         if let Some(normalized) = self.lift_again_arguments(node) {
             return self.expression(&normalized);
         }
-        match &node.kind {
+        let value = match &node.kind {
             NodeKind::Pipe(value, target) => self.pipe_expression(node, value, target),
             NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
                 let arguments = args
@@ -924,7 +929,9 @@ impl Lowerer {
             NodeKind::Neg(value) => self.unary_expression(UnaryOp::Negate, value),
             NodeKind::Not(value) => self.unary_expression(UnaryOp::Not, value),
             _ => self.literal_expression(node),
-        }
+        }?;
+        let value = self.unpack_unhandled_outcome(value)?;
+        self.coerce_outcome_answer(value)
     }
 
     fn pipe_expression(
@@ -1616,6 +1623,7 @@ pub fn lower_program(
         with_types: checked.with_types.clone(),
         operations: checked.operations.clone(),
         default_operations: checked.default_operations.clone(),
+        propagation_effects: propagation_effects(&ast.items),
         handlers: ast
             .items
             .iter()
@@ -1670,6 +1678,36 @@ fn outcome_parts(ty: &Type) -> Result<(Type, Type, Type), String> {
     let answer = args.get(1).cloned().unwrap_or_else(|| success.clone());
     let payload = args.get(2).cloned().unwrap_or(Type::Void);
     Ok((success, answer, payload))
+}
+
+fn propagation_effects(items: &[crate::parser::Item]) -> std::collections::HashSet<String> {
+    let mut effects = std::collections::HashSet::new();
+    collect_propagation_effects(items, &mut effects);
+    effects
+}
+
+fn collect_propagation_effects(
+    items: &[crate::parser::Item],
+    effects: &mut std::collections::HashSet<String>,
+) {
+    for item in items {
+        match item {
+            crate::parser::Item::Effect(effect)
+                if effect.ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        crate::parser::OpKind::Abort | crate::parser::OpKind::Again
+                    )
+                }) =>
+            {
+                effects.insert(effect.name.clone());
+            }
+            crate::parser::Item::ModuleImpl(module) => {
+                collect_propagation_effects(&module.items, effects);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn handler_operations(
@@ -3389,6 +3427,9 @@ impl Lowerer {
         };
         match self.handler_for("raise") {
             Some(_) => self.abort_outcome_with(vec![exception], "raise", success),
+            None if self.context_answer.is_some() => {
+                self.abort_outcome_with(vec![exception], "raise", success)
+            }
             None => self.abort_raise_with("raise", vec![exception], success),
         }
     }
@@ -3410,7 +3451,7 @@ impl Lowerer {
                 }
             }
             crate::parser::OpKind::Abort => {
-                if self.handler_for(name).is_some() {
+                if self.handler_for(name).is_some() || self.context_answer.is_some() {
                     self.abort_outcome(node, arguments, name)
                 } else {
                     self.abort_raise(node, name, arguments)
@@ -3811,6 +3852,9 @@ impl Lowerer {
                 let result = self.actual_type(result)?;
                 let result = match self.answer_for_row(row) {
                     Some(answer) => Type::Data(OUTCOME.into(), vec![result, answer, Type::Void]),
+                    None if self.row_carries_propagation(row) => {
+                        Type::Data(OUTCOME.into(), vec![result.clone(), result, Type::Void])
+                    }
                     None => result,
                 };
                 Ok(Type::Closure(parameters, Box::new(result)))
@@ -4019,14 +4063,17 @@ impl Lowerer {
         arguments: Vec<Expression>,
         rest: Option<(&crate::parser::Node, Option<&crate::parser::Pattern>)>,
     ) -> Result<Expression, String> {
-        let handler = self.handler_for(name).cloned().ok_or("unhandled again")?;
         // 直接式では enclosing の outcome が無いので、その場で最も内側の
         // answer を使う。腕と yield が同じ answer を運び、分岐で揃う。
+        // handler の外で作る閉包は、呼ぶ側の `with` が `$Yield` を解釈する。
         let answer = match &self.context_answer {
             Some(answer) => answer.clone(),
             None => match self.again_answers.last() {
                 Some(answer) => answer.clone(),
-                None => self.answer_for_handler(&handler)?,
+                None => {
+                    let handler = self.handler_for(name).cloned().ok_or("unhandled again")?;
+                    self.answer_for_handler(&handler)?
+                }
             },
         };
         let constructor = self.yield_constructor(name);
@@ -4370,6 +4417,41 @@ impl Lowerer {
         if convert.forwarding {
             arms.extend(self.forward_yield_arms(handler, variable, convert)?);
             arms.extend(self.forward_fail_arms(handler, variable, convert)?);
+        } else {
+            arms.extend(self.abort_unhandled_fail_arms(handler, variable, convert)?);
+        }
+        Ok(arms)
+    }
+
+    // いちばん外側の handler に、この handler が扱わない `$Fail` が届いたら
+    // 呼び手の handler が無いので abort する。閉包が handler の外で作られても
+    // 失敗を `$Outcome` で運ぶので、ここで止めないと switch が落ちる。
+    fn abort_unhandled_fail_arms(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        variable: &Expression,
+        convert: &ConvertCtx,
+    ) -> Result<Vec<(String, Expression)>, String> {
+        let operations: Vec<_> = self.fail_ids.keys().cloned().collect();
+        let mut arms = Vec::new();
+        for operation in operations {
+            if handler_has_operation(handler, &operation) {
+                continue;
+            }
+            let constructor = self.fail_constructor(&operation);
+            if !self.operation_types.contains_key(&constructor) {
+                continue;
+            }
+            let payload = project(
+                variable,
+                &constructor,
+                0,
+                self.outcome_payload(&constructor)?,
+            );
+            arms.push((
+                constructor,
+                self.abort_unhandled_payload(payload, convert.outgoing.clone())?,
+            ));
         }
         Ok(arms)
     }
@@ -5036,6 +5118,358 @@ impl Lowerer {
             .any(Self::handler_has_propagation_ops)
     }
 
+    fn needs_outcome(&self) -> bool {
+        self.stack_needs_outcome() || self.context_answer.is_some()
+    }
+
+    fn row_carries_propagation(&self, row: &crate::types::Row) -> bool {
+        let labels = match row {
+            crate::types::Row::Closed(labels) | crate::types::Row::Open(_, labels) => labels,
+            crate::types::Row::Var(_) => return false,
+        };
+        labels.iter().any(|label| {
+            self.propagation_effects
+                .contains(&crate::types::effect_ctor(label))
+        })
+    }
+
+    fn scheme_carries_propagation(&self, scheme: &crate::types::Scheme) -> bool {
+        let mut inference = crate::types::Inference::default();
+        match inference.instantiate(scheme) {
+            Ty::Fn(_, _, row) => self.row_carries_propagation(&row),
+            _ => false,
+        }
+    }
+
+    fn outcome_answer_from_arguments(&self, types: &[Type]) -> Option<Type> {
+        types.iter().find_map(|ty| match ty {
+            Type::Closure(_, result) if is_outcome(result) => {
+                outcome_parts(result).ok().map(|(_, answer, _)| answer)
+            }
+            _ => None,
+        })
+    }
+
+    fn unhandled_propagation_answer(
+        &self,
+        scheme: &crate::types::Scheme,
+        types: &[Type],
+        body_result: &Type,
+    ) -> Option<Type> {
+        if self.stack_needs_outcome() {
+            return None;
+        }
+        if let Some(answer) = self.outcome_answer_from_arguments(types) {
+            return Some(answer);
+        }
+        self.scheme_carries_propagation(scheme)
+            .then(|| strip_outcome(body_result.clone()))
+    }
+
+    // handler の無い位置で `$Outcome` が来たら、成功値を取り出し、失敗は abort する。
+    // 閉包の本体を lower している間はほどかない。ほどくと後の handler が `$Fail` を見られない。
+    fn unpack_unhandled_outcome(&mut self, value: Expression) -> Result<Expression, String> {
+        if self.needs_outcome() || !is_outcome(&value.ty()) {
+            return Ok(value);
+        }
+        let (success, _, _) = outcome_parts(&value.ty())?;
+        self.unpack_outcome_value(value, &success)
+    }
+
+    fn unpack_outcome_value(
+        &mut self,
+        value: Expression,
+        success: &Type,
+    ) -> Result<Expression, String> {
+        let ty = value.ty();
+        let id = self.next;
+        self.next += 1;
+        let variable = Expression::Variable { id, ty: ty.clone() };
+        let done = Expression::Project {
+            value: Box::new(variable.clone()),
+            constructor: DONE.into(),
+            index: 0,
+            result: success.clone(),
+        };
+        let mut arms = vec![(DONE.into(), done)];
+        for constructor in self.fail_constructors() {
+            let payload_ty = self.outcome_payload(&constructor)?;
+            let payload = Expression::Project {
+                value: Box::new(variable.clone()),
+                constructor: constructor.clone(),
+                index: 0,
+                result: payload_ty,
+            };
+            arms.push((
+                constructor,
+                self.abort_unhandled_payload(payload, success.clone())?,
+            ));
+        }
+        Ok(Expression::Let {
+            id,
+            value: Box::new(value),
+            body: Box::new(Expression::Switch {
+                value: Box::new(variable),
+                arms,
+                fallback: Some(Box::new(Expression::Unreachable {
+                    result: success.clone(),
+                })),
+                result: success.clone(),
+            }),
+        })
+    }
+
+    fn fail_constructors(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .operation_types
+            .keys()
+            .filter(|name| name.starts_with("$Fail#"))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn abort_unhandled_payload(
+        &mut self,
+        payload: Expression,
+        result: Type,
+    ) -> Result<Expression, String> {
+        if payload.ty() == Type::Data("Exception".into(), vec![]) {
+            self.abort_raise_with("raise", vec![payload], result)
+        } else {
+            self.abort_raise_with("unhandled abort", vec![], result)
+        }
+    }
+
+    fn current_outcome_answer(&self) -> Option<Type> {
+        self.context_answer
+            .clone()
+            .or_else(|| self.again_answers.last().cloned())
+            .or_else(|| self.handler_answers.last().cloned().flatten())
+    }
+
+    // 閉包を作った位置の答え型と、呼ぶ位置の handler の答え型が違うとき、
+    // `$Done` / `$Fail` の中身はそのままに型だけを呼び手へ揃える。
+    fn coerce_outcome_answer(&mut self, value: Expression) -> Result<Expression, String> {
+        if !is_outcome(&value.ty()) {
+            return Ok(value);
+        }
+        let Some(answer) = self.current_outcome_answer() else {
+            return Ok(value);
+        };
+        let (_, incoming, _) = outcome_parts(&value.ty())?;
+        if incoming == answer {
+            return Ok(value);
+        }
+        let outgoing = Type::Data(
+            OUTCOME.into(),
+            vec![
+                outcome_parts(&value.ty())?.0,
+                answer,
+                outcome_parts(&value.ty())?.2,
+            ],
+        );
+        self.call_reanswer(value, outgoing)
+    }
+
+    fn call_reanswer(&mut self, value: Expression, outgoing: Type) -> Result<Expression, String> {
+        let incoming = value.ty();
+        let function = self.reanswer_function(&incoming, &outgoing)?;
+        let signature = Signature {
+            parameters: vec![incoming],
+            result: outgoing,
+        };
+        Expression::call_direct(function, &signature, vec![value])
+    }
+
+    fn reanswer_function(
+        &mut self,
+        incoming: &Type,
+        outgoing: &Type,
+    ) -> Result<FunctionId, String> {
+        if let Some((_, _, id)) = self
+            .reanswer_functions
+            .iter()
+            .find(|(from, to, _)| from == incoming && to == outgoing)
+        {
+            return Ok(*id);
+        }
+        let id = FunctionId(self.next_function);
+        self.next_function += 1;
+        self.reanswer_functions
+            .push((incoming.clone(), outgoing.clone(), id));
+        let param = self.next;
+        self.next += 1;
+        let variable = Expression::Variable {
+            id: param,
+            ty: incoming.clone(),
+        };
+        let (success, _, _) = outcome_parts(incoming)?;
+        let arms = self.reanswer_arms(&variable, &success, outgoing)?;
+        self.functions.push(Function {
+            captures: Vec::new(),
+            id,
+            name: format!("reanswer_{}", id.0),
+            signature: Signature {
+                parameters: vec![incoming.clone()],
+                result: outgoing.clone(),
+            },
+            parameters: vec![param],
+            body: Expression::Switch {
+                value: Box::new(variable),
+                arms,
+                fallback: Some(Box::new(Expression::Unreachable {
+                    result: outgoing.clone(),
+                })),
+                result: outgoing.clone(),
+            }
+            .in_tail_position(),
+        });
+        Ok(id)
+    }
+
+    fn reanswer_arms(
+        &mut self,
+        variable: &Expression,
+        success: &Type,
+        outgoing: &Type,
+    ) -> Result<Vec<(String, Expression)>, String> {
+        let mut arms = vec![(
+            DONE.into(),
+            Expression::Construct {
+                constructor: DONE.into(),
+                fields: vec![Expression::Project {
+                    value: Box::new(variable.clone()),
+                    constructor: DONE.into(),
+                    index: 0,
+                    result: success.clone(),
+                }],
+                result: outgoing.clone(),
+            },
+        )];
+        for constructor in self.fail_constructors() {
+            let payload_ty = self.outcome_payload(&constructor)?;
+            arms.push((
+                constructor.clone(),
+                Expression::Construct {
+                    fields: vec![Expression::Project {
+                        value: Box::new(variable.clone()),
+                        constructor: constructor.clone(),
+                        index: 0,
+                        result: payload_ty,
+                    }],
+                    constructor,
+                    result: outgoing.clone(),
+                },
+            ));
+        }
+        for constructor in self.yield_constructors() {
+            arms.push(self.reanswer_yield_arm(variable, &constructor, outgoing)?);
+        }
+        Ok(arms)
+    }
+
+    fn yield_constructors(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .operation_types
+            .keys()
+            .filter(|name| name.starts_with("$Yield#"))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn reanswer_yield_arm(
+        &mut self,
+        variable: &Expression,
+        constructor: &str,
+        outgoing: &Type,
+    ) -> Result<(String, Expression), String> {
+        let signature = self
+            .operation_types
+            .get(constructor)
+            .cloned()
+            .ok_or("operation type missing")?;
+        let payload_ty = signature.parameters.first().cloned().unwrap_or(Type::Void);
+        let input = signature.result.clone();
+        let incoming = variable.ty();
+        let continuation = Expression::Project {
+            value: Box::new(variable.clone()),
+            constructor: constructor.into(),
+            index: 1,
+            result: Type::Closure(vec![input.clone()], Box::new(incoming)),
+        };
+        let wrapped = self.wrap_reanswer_continuation(continuation, &input, outgoing)?;
+        Ok((
+            constructor.into(),
+            Expression::Construct {
+                constructor: constructor.into(),
+                fields: vec![
+                    Expression::Project {
+                        value: Box::new(variable.clone()),
+                        constructor: constructor.into(),
+                        index: 0,
+                        result: payload_ty,
+                    },
+                    wrapped,
+                ],
+                result: outgoing.clone(),
+            },
+        ))
+    }
+
+    fn wrap_reanswer_continuation(
+        &mut self,
+        continuation: Expression,
+        input: &Type,
+        outgoing: &Type,
+    ) -> Result<Expression, String> {
+        let capture = self.next;
+        self.next += 1;
+        let param = self.next;
+        self.next += 1;
+        let Type::Closure(_, resumed_result) = continuation.ty() else {
+            return Err("again continuation is not a closure".into());
+        };
+        let resumed = Expression::CallClosure {
+            closure: Box::new(Expression::Variable {
+                id: capture,
+                ty: continuation.ty(),
+            }),
+            arguments: vec![Expression::Variable {
+                id: param,
+                ty: input.clone(),
+            }],
+            result: *resumed_result,
+        };
+        let body = if resumed.ty() == *outgoing {
+            resumed
+        } else {
+            self.call_reanswer(resumed, outgoing.clone())?
+        };
+        let id = FunctionId(self.next_function);
+        self.next_function += 1;
+        let signature = Signature {
+            parameters: vec![input.clone()],
+            result: outgoing.clone(),
+        };
+        self.functions.push(Function {
+            captures: vec![(capture, continuation.ty())],
+            id,
+            name: format!("reanswer_cont_{}", id.0),
+            signature: signature.clone(),
+            parameters: vec![param],
+            body: body.in_tail_position(),
+        });
+        Ok(Expression::MakeClosure {
+            function: id,
+            signature,
+            captures: vec![continuation],
+        })
+    }
+
     fn scheme_carries_effect(scheme: &crate::types::Scheme, effect: &str) -> bool {
         let mut inference = crate::types::Inference::default();
         match inference.instantiate(scheme) {
@@ -5136,6 +5570,7 @@ impl Lowerer {
             parameters: types.clone(),
             result: *result,
         };
+        let saved_answer = self.enter_lambda_answer(&resolved, signature.result.clone());
         let saved = std::mem::take(&mut self.scope);
         for (name, binding) in &saved {
             if !params.iter().any(|param| &param.name == name)
@@ -5161,6 +5596,7 @@ impl Lowerer {
         self.next_function += 1;
         let body = self.expression(body);
         self.scope = saved;
+        self.context_answer = saved_answer;
         let body = body?.in_tail_position();
         let (body, result) = self.lambda_result(body, &declared_result, &signature.result)?;
         let signature = Signature {
@@ -5183,6 +5619,18 @@ impl Lowerer {
                 .map(|(id, ty)| Expression::Variable { id, ty })
                 .collect(),
         })
+    }
+
+    fn enter_lambda_answer(&mut self, resolved: &Ty, success: Type) -> Option<Type> {
+        let saved = self.context_answer.clone();
+        if self.context_answer.is_none() && !self.stack_needs_outcome() {
+            if let Ty::Fn(_, _, row) = resolved {
+                if self.row_carries_propagation(row) {
+                    self.context_answer = Some(success);
+                }
+            }
+        }
+        saved
     }
 
     /// 閉包の本体 `body` を、宣言側の結果型 `signature_result` に合わせる。
@@ -5900,8 +6348,10 @@ impl Lowerer {
         if params.len() != types.len() {
             return Err("function arity mismatch".into());
         }
-        let outcome_answer = self.outcome_answer(&scheme, &types)?;
-        let outcome = outcome_answer.is_some();
+        let mut outcome_answer = self.outcome_answer(&scheme, &types)?;
+        let outcome = outcome_answer.is_some()
+            || self.scheme_carries_propagation(&scheme)
+            || self.outcome_answer_from_arguments(&types).is_some();
         // 期待する結果型を渡す単一化用に、source 側の結果型（outcome を外した形）
         // を用意する。引数から結果型が決まらない形（契約の member が返す閉包の
         // 引数など）はこちらから取る。期待する結果型も本体が実際の型で下ろれて
@@ -5955,6 +6405,9 @@ impl Lowerer {
                 Err(_) => inferred.result.clone(),
             },
         };
+        if outcome_answer.is_none() {
+            outcome_answer = self.unhandled_propagation_answer(&scheme, &types, &body_result);
+        }
         let signature = self.outcome_signature(
             &types,
             &Signature {
@@ -6162,6 +6615,13 @@ impl Lowerer {
                 self.recursive_results.truncate(recursive_marker);
                 return Err(error);
             }
+        };
+        // REPL は `hado_step` を直に呼ぶので、`main` の呼び出し位置でほどく
+        // `$Outcome` が残る。印字と束縛は成功型を見る。
+        let lowered = if name == "hado_step" || name.ends_with("$hado_step") {
+            self.unpack_unhandled_outcome(lowered)?
+        } else {
+            lowered
         };
         // 自分の id を指す控えだけを取り、ほかの単相化のぶんは戻す。本体を lower して
         // いる間に別の単相化が走ると、その中から自分を呼ぶ控えがここへ積まれる。

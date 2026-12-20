@@ -492,6 +492,89 @@ fn division_inside_lambda_under_handler_reaches_the_abort_arm() {
     }
 }
 
+// handler の外で作った abort 付きの関数値を `with` の中で呼んでも、呼び手の
+// handler が捕まえる。直す前は閉包が handler 無しで単相化され、`DivisionByZero`
+// や `NotFound` が handler を素通りしていた。
+#[test]
+fn abort_handler_catches_a_closure_created_outside_the_with() {
+    for (source, expected) in [
+        (
+            "handler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef g x => Int.to_string (8 / x)\ndef main =\n  g as f ->\n  with Catch ->\n  f 0\n",
+            "caught",
+        ),
+        (
+            "handler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef main =\n  fn(x => Int.to_string (8 / x)) as f ->\n  with Catch ->\n  f 0\n",
+            "caught",
+        ),
+        (
+            "handler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef g x => Int.to_string (8 / x)\ndef apply f x => f x\ndef main =\n  g as f ->\n  with Catch ->\n  apply f 0\n",
+            "caught",
+        ),
+        (
+            "handler Error as Catch\nabort raise e => e.message\nreturn value => value\ndef read p => read_file p\ndef main =\n  read as f ->\n  with Catch ->\n  f \"/no/such/hado-file\" as b ->\n  Bytes.to_string b\n",
+            "NotFound",
+        ),
+        (
+            "handler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef g x => Int.to_string (8 / x)\ndef main =\n  g as f ->\n  with Catch ->\n  f 2\n",
+            "4",
+        ),
+        (
+            "handler Error as ToOption\nabort raise _ => None\nreturn value => Some(value)\ndef g x => 8 / x\ndef main =\n  g as f ->\n  if (with ToOption -> f 0) | Some(n) => Int.to_string n | \"none\"\n",
+            "none",
+        ),
+        (
+            "handler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef g x => Int.to_string (8 / x)\ndef main =\n  g as f ->\n  with Catch ->\n  if List.map [0] f | [s] => s | \"empty\"\n",
+            "caught",
+        ),
+        (
+            "effect Boom\nabort boom\nhandler Boom as Catch\nabort boom => \"caught\"\nreturn value => value\ndef g n => if n == 0 => boom | \"ok\"\ndef main =\n  g as f ->\n  with Catch ->\n  f 0\n",
+            "caught",
+        ),
+        (
+            "effect Yield\nagain yield: Int\nhandler Yield as Collect\nagain yield =>\n  resume 1\nreturn value => value\ndef g n => yield + n\ndef main =\n  g as f ->\n  with Collect ->\n  Int.to_string (f 0)\n",
+            "1",
+        ),
+    ] {
+        let case = Case::new();
+        case.write("main.hd", source);
+        let built = case.build("main.hd");
+        assert_eq!(
+            built.status.code(),
+            Some(0),
+            "{source}\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let output = case.run("main.hd");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, format!("{expected}\n").as_bytes(), "{source}");
+        assert!(output.stderr.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn unhandled_abort_closure_still_raises_outside_the_handler() {
+    let case = Case::new();
+    case.write("main.hd", "def g x => 8 / x\ndef main = g as f ->\n  f 0\n");
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = Command::new(case.0.join("main")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "DivisionByZero"
+    );
+}
+
 #[test]
 fn error_handler_arm_does_not_catch_its_own_raise() {
     let case = Case::new();
