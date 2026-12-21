@@ -863,7 +863,7 @@ fn module_exports_can_be_used_as_function_values() {
     let output = hado::dump_mono(source, "t").unwrap();
     assert!(output.contains("MakeClosure { captures: [], function: FunctionId(0)"));
     assert!(output.contains("TailCallClosure"));
-    assert!(output.contains("name: \"M.inc\""));
+    assert!(output.contains("name: \"M.inc$open\""));
 }
 
 #[test]

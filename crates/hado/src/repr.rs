@@ -123,6 +123,33 @@ pub fn record_layout(
     aggregate_layout(&fields, pointer_bytes, false)
 }
 
+fn outcome_fields(
+    constructor: &str,
+    ty: &Type,
+    checked: &Checked,
+) -> Result<Vec<MachineType>, String> {
+    Ok(match constructor {
+        "$Done" => {
+            let Type::Data(_, args) = ty else {
+                unreachable!()
+            };
+            vec![machine_type(
+                args.first().ok_or("outcome missing success type")?,
+                checked,
+            )?]
+        }
+        _ if constructor.starts_with("$Yield#") => vec![MachineType::I64, MachineType::Pointer],
+        _ if constructor.starts_with("$Once#") => {
+            let arity = crate::mono::once_arity(constructor).max(1);
+            let mut fields = vec![MachineType::I64; arity];
+            fields.push(MachineType::Pointer);
+            fields
+        }
+        _ if constructor.starts_with("$Fail#") => vec![MachineType::I64],
+        _ => return Err("unknown outcome constructor".into()),
+    })
+}
+
 pub fn constructor_layout(
     constructor: &str,
     ty: &Type,
@@ -132,20 +159,7 @@ pub fn constructor_layout(
     if matches!(ty, Type::Data(name, _) if name == crate::mono::OUTCOME) {
         // Payloads occupy a full slot: concrete store/load types live in mono's
         // Construct/Project nodes, while every effect shares these offsets.
-        let fields = match constructor {
-            "$Done" => {
-                let Type::Data(_, args) = ty else {
-                    unreachable!()
-                };
-                vec![machine_type(
-                    args.first().ok_or("outcome missing success type")?,
-                    checked,
-                )?]
-            }
-            _ if constructor.starts_with("$Yield#") => vec![MachineType::I64, MachineType::Pointer],
-            _ if constructor.starts_with("$Fail#") => vec![MachineType::I64],
-            _ => return Err("unknown outcome constructor".into()),
-        };
+        let fields = outcome_fields(constructor, ty, checked)?;
         return Ok(Some(aggregate_layout(&fields, pointer_bytes, true)?));
     }
     let scheme = checked
