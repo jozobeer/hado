@@ -2483,3 +2483,56 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+// 関数値は作った位置ではなく呼ぶ位置の handler で `once` を解く。
+// 外で作って `with` の中で呼ぶと、直す前は `unhandled operation` か既定実装になる。
+#[test]
+fn once_function_value_created_outside_with_uses_the_call_site_handler() {
+    runs_effectful_closure_source(
+        "effect Ask\nonce ask: Int\ndef g x => ask + x\nhandler Ask as Seven\nonce ask => 7\ndef main = Int.to_string (g as f -> with Seven -> f 1)\n",
+        "8",
+    );
+}
+
+#[test]
+fn once_lambda_created_outside_with_uses_the_call_site_handler() {
+    runs_effectful_closure_source(
+        "effect Ask\nonce ask: Int\nhandler Ask as Seven\nonce ask => 7\ndef main = fn(x => ask + x) as f -> Int.to_string (with Seven -> f 1)\n",
+        "8",
+    );
+}
+
+#[test]
+fn io_handler_intercepts_a_function_value_created_outside_the_with() {
+    runs_effectful_closure_source(
+        "handler Io as Fake\nonce read_file _ => Bytes.of_string \"fake\"\nonce write_file _ _ => ()\nonce log _ => ()\nonce log_error _ => ()\nonce read_dir _ => []\nonce read_stdin => Bytes.of_string \"\"\ndef load p => read_file p\ndef main = load as f -> with Fake -> f \"missing\" as b -> Bytes.to_string b\n",
+        "fake",
+    );
+}
+
+#[test]
+fn io_handler_does_not_leak_through_a_function_value_created_inside_the_with() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Io as Fake\nonce read_file _ => Bytes.of_string \"fake\"\nonce write_file _ _ => ()\nonce log _ => ()\nonce log_error _ => ()\nonce read_dir _ => []\nonce read_stdin => Bytes.of_string \"\"\ndef load p => read_file p\ndef main = (with Fake -> load) as f -> f \"definitely-missing-hado-once-escape\" as b -> Bytes.to_string b\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stderr, b"NotFound\n");
+}
+
+#[test]
+fn io_handler_at_the_call_site_wins_over_the_creation_site() {
+    runs_effectful_closure_source(
+        "handler Io as Fake\nonce read_file _ => Bytes.of_string \"fake\"\nonce write_file _ _ => ()\nonce log _ => ()\nonce log_error _ => ()\nonce read_dir _ => []\nonce read_stdin => Bytes.of_string \"\"\nhandler Io as Other\nonce read_file _ => Bytes.of_string \"other\"\nonce write_file _ _ => ()\nonce log _ => ()\nonce log_error _ => ()\nonce read_dir _ => []\nonce read_stdin => Bytes.of_string \"\"\ndef load p => read_file p\ndef main = (with Fake -> load) as f -> with Other -> f \"x\" as b -> Bytes.to_string b\n",
+        "other",
+    );
+}

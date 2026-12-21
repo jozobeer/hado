@@ -53,6 +53,7 @@ pub const ARRAY: &str = "Array";
 const DONE: &str = "$Done";
 const FAIL: &str = "$Fail";
 const YIELD: &str = "$Yield";
+const ONCE: &str = "$Once";
 
 pub(crate) fn outcome_tag(constructor: &str) -> Option<u32> {
     if constructor == DONE {
@@ -61,7 +62,18 @@ pub(crate) fn outcome_tag(constructor: &str) -> Option<u32> {
     if let Some(tag) = constructor.strip_prefix("$Fail#") {
         return tag.parse().ok();
     }
+    if let Some(rest) = constructor.strip_prefix("$Once#") {
+        return rest.split('#').next()?.parse().ok();
+    }
     constructor.strip_prefix("$Yield#")?.parse().ok()
+}
+
+pub(crate) fn once_arity(constructor: &str) -> usize {
+    constructor
+        .strip_prefix("$Once#")
+        .and_then(|rest| rest.split('#').nth(1))
+        .and_then(|arity| arity.parse().ok())
+        .unwrap_or(1)
 }
 
 fn is_outcome(ty: &Type) -> bool {
@@ -561,6 +573,10 @@ struct Lowerer {
     /// 二番目以降の again / abort が最初の腕で処理される。
     fail_ids: std::collections::HashMap<String, u32>,
     yield_ids: std::collections::HashMap<String, u32>,
+    once_ids: std::collections::HashMap<String, u32>,
+    /// 関数値と lambda は作った位置の handler ではなく、呼ぶ位置の handler で
+    /// `once` を解く。開いた `once` は `$Once` として呼び手へ渡す。
+    open_once: bool,
     operation_types: std::collections::HashMap<String, Signature>,
     next_fail_tag: u32,
     next_function: usize,
@@ -692,6 +708,9 @@ impl Lowerer {
         if self.is_abort_node(node) && self.handler_for_node(node).is_some() {
             return true;
         }
+        if self.open_once && self.is_once_node(node) {
+            return true;
+        }
         // `|>` の target も `Apply` と同じ callee として見る。書いた形が違うだけで
         // 効果の有無が変わらないようにする。
         if let Some((callee, arguments)) = call_parts(node) {
@@ -748,7 +767,7 @@ impl Lowerer {
         callee: &crate::parser::Node,
         arguments: &[&crate::parser::Node],
     ) -> bool {
-        if self.stack_needs_outcome() && self.callee_is_outcome_closure(callee) {
+        if self.callee_is_outcome_closure(callee) {
             return true;
         }
         let name = match &callee.kind {
@@ -887,7 +906,7 @@ impl Lowerer {
         if let Some(normalized) = self.lift_again_arguments(node) {
             return self.expression(&normalized);
         }
-        match &node.kind {
+        let value = match &node.kind {
             NodeKind::Pipe(value, target) => self.pipe_expression(node, value, target),
             NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
                 let arguments = args
@@ -924,7 +943,8 @@ impl Lowerer {
             NodeKind::Neg(value) => self.unary_expression(UnaryOp::Negate, value),
             NodeKind::Not(value) => self.unary_expression(UnaryOp::Not, value),
             _ => self.literal_expression(node),
-        }
+        }?;
+        Ok(value)
     }
 
     fn pipe_expression(
@@ -1273,11 +1293,16 @@ impl Lowerer {
         if self.is_again_node(value) {
             return self.again_do(value, body, None);
         }
+        if self.open_once && self.is_once_node(value) {
+            return self.once_do(value, body, None);
+        }
         if self.is_abort_node(value) && self.handler_for_node(value).is_some() {
             return self.expression(value);
         }
         let source = self.expression(value)?;
-        let captures = self.contains_again(value) || self.contains_handled_call(value);
+        let captures = self.contains_again(value)
+            || self.contains_handled_call(value)
+            || (self.open_once && self.contains_once(value));
         if is_outcome(&source.ty()) {
             return self.propagate_do_outcome(node, value, body, source, captures);
         }
@@ -1351,7 +1376,12 @@ impl Lowerer {
         if self.is_again_node(value) {
             return self.again_do(value, body, Some(pat));
         }
-        let captures = self.contains_again(value) || self.contains_handled_call(value);
+        if self.open_once && self.is_once_node(value) {
+            return self.once_do(value, body, Some(pat));
+        }
+        let captures = self.contains_again(value)
+            || self.contains_handled_call(value)
+            || (self.open_once && self.contains_once(value));
         let value = self.expression(value)?;
         if is_outcome(&value.ty()) {
             if captures {
@@ -1640,6 +1670,7 @@ pub fn lower_program(
     lowerer.collect_modules(&instances, "");
     lowerer.schemes.extend(checked.module_definitions.clone());
     let body = lowerer.expression(ast.main().ok_or("main must be a value definition")?)?;
+    let body = lowerer.unpack_open_once(body)?;
     lowerer.flush_pending_binds()?;
     Ok(Program {
         entry: body.in_tail_position(),
@@ -3403,7 +3434,9 @@ impl Lowerer {
         match kind {
             crate::parser::OpKind::Again => self.again_operation(node, name, arguments, None),
             crate::parser::OpKind::Once => {
-                if self.handler_for(name).is_some() {
+                if self.open_once {
+                    self.once_open(node, name, arguments, None)
+                } else if self.handler_for(name).is_some() {
                     self.handled_operation(name, arguments)
                 } else {
                     self.default_operation(node, name, arguments)
@@ -3754,6 +3787,47 @@ impl Lowerer {
         tag
     }
 
+    fn once_constructor(&mut self, operation: &str, arity: usize) -> String {
+        format!("{ONCE}#{}#{arity}", self.once_tag_for(operation))
+    }
+
+    fn registered_once_constructor(&self, operation: &str) -> Option<String> {
+        let tag = self.once_ids.get(operation)?;
+        let prefix = format!("{ONCE}#{tag}#");
+        self.operation_types
+            .keys()
+            .find(|name| name.starts_with(&prefix))
+            .cloned()
+    }
+
+    fn once_tag_for(&mut self, operation: &str) -> u32 {
+        if let Some(&tag) = self.once_ids.get(operation) {
+            return tag;
+        }
+        let tag = self.alloc_outcome_tag();
+        self.once_ids.insert(operation.to_string(), tag);
+        tag
+    }
+
+    fn scheme_carries_once(&self, scheme: &crate::types::Scheme) -> bool {
+        Self::scheme_carries_effects(scheme)
+    }
+
+    fn contains_once(&self, node: &crate::parser::Node) -> bool {
+        self.is_once_node(node)
+            || crate::check::children(node)
+                .iter()
+                .any(|child| self.contains_once(child))
+    }
+
+    fn keep_outcome(&self) -> bool {
+        self.open_once
+            || !self.handler_stack.is_empty()
+            || self.stack_needs_outcome()
+            || self.context_answer.is_some()
+            || self.rewriting_return
+    }
+
     fn alloc_outcome_tag(&mut self) -> u32 {
         if self.next_fail_tag < 1 {
             self.next_fail_tag = 1;
@@ -3901,10 +3975,15 @@ impl Lowerer {
             .filter(|(index, _)| !self.arm_handlers.contains(index))
             .map(|(_, handler)| handler.name.as_str())
             .collect::<Vec<_>>();
-        if handlers.is_empty() {
-            return name.into();
+        let mut specialized = if handlers.is_empty() {
+            name.into()
+        } else {
+            format!("{name}#{}", handlers.join("/"))
+        };
+        if self.open_once {
+            specialized.push_str("$open");
         }
-        format!("{name}#{}", handlers.join("/"))
+        specialized
     }
 
     fn scheme_carries_effects(scheme: &crate::types::Scheme) -> bool {
@@ -3942,6 +4021,13 @@ impl Lowerer {
             !self.scope.contains_key(name)
                 && self.operations.get(name) == Some(&crate::parser::OpKind::Again)
         }) || matches!(&node.kind, crate::parser::NodeKind::DoQ { value, .. } if self.is_again_node(value))
+    }
+
+    fn is_once_node(&self, node: &crate::parser::Node) -> bool {
+        self.operation_name(node).is_some_and(|name| {
+            !self.scope.contains_key(name)
+                && self.operations.get(name) == Some(&crate::parser::OpKind::Once)
+        }) || matches!(&node.kind, crate::parser::NodeKind::DoQ { value, .. } if self.is_once_node(value))
     }
 
     fn again_answer_of(&self, node: &crate::parser::Node) -> Result<Option<Type>, String> {
@@ -3987,6 +4073,104 @@ impl Lowerer {
             _ => Vec::new(),
         };
         self.again_operation(value, &name, arguments, Some((rest, pat)))
+    }
+
+    fn once_do(
+        &mut self,
+        value: &crate::parser::Node,
+        rest: &crate::parser::Node,
+        pat: Option<&crate::parser::Pattern>,
+    ) -> Result<Expression, String> {
+        if let Some(value) = self.lift_again_arguments(value) {
+            let pat = pat.cloned().unwrap_or(crate::parser::Pattern {
+                kind: crate::parser::PatternKind::Underscore,
+                span: value.span,
+            });
+            let node = crate::parser::Node {
+                span: value.span,
+                kind: crate::parser::NodeKind::Let {
+                    pat,
+                    value: Box::new(value),
+                    body: Box::new(rest.clone()),
+                },
+            };
+            return self.expression(&node);
+        }
+        let name = self
+            .operation_name(value)
+            .ok_or("once do without operation")?
+            .to_string();
+        let arguments = match &value.kind {
+            crate::parser::NodeKind::Apply(_, args) | crate::parser::NodeKind::Call(_, args) => {
+                args.iter()
+                    .map(|arg| self.expression(arg))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            _ => Vec::new(),
+        };
+        self.once_open(value, &name, arguments, Some((rest, pat)))
+    }
+
+    fn once_open(
+        &mut self,
+        node: &crate::parser::Node,
+        name: &str,
+        arguments: Vec<Expression>,
+        rest: Option<(&crate::parser::Node, Option<&crate::parser::Pattern>)>,
+    ) -> Result<Expression, String> {
+        let input = self.again_result_type(node)?;
+        let answer = self
+            .context_answer
+            .clone()
+            .or_else(|| self.again_answers.last().cloned())
+            .unwrap_or_else(|| input.clone());
+        let constructor = self.once_constructor(name, arguments.len());
+        self.operation_types.insert(
+            constructor.clone(),
+            Signature {
+                parameters: arguments.iter().map(Expression::ty).collect(),
+                result: input.clone(),
+            },
+        );
+        let mut fields = arguments;
+        if fields.is_empty() {
+            fields.push(Expression::Constant(Constant::Void));
+        }
+        let outcome = Type::Data(OUTCOME.into(), vec![input.clone(), answer, Type::Void]);
+        let continuation = match rest {
+            Some((body, pat)) => self.make_continuation(body, pat, &outcome)?,
+            None => {
+                let param = self.next;
+                self.next += 1;
+                let id = FunctionId(self.next_function);
+                self.next_function += 1;
+                let body = self.done(
+                    Expression::Variable {
+                        id: param,
+                        ty: input.clone(),
+                    },
+                    &outcome,
+                )?;
+                self.continuation_function(
+                    id,
+                    (param, input),
+                    Vec::new(),
+                    body.in_tail_position(),
+                    &outcome,
+                )?
+            }
+        };
+        Ok(Expression::Construct {
+            constructor,
+            result: match continuation.ty() {
+                Type::Closure(_, result) => *result,
+                _ => return Err("once continuation is not a closure".into()),
+            },
+            fields: {
+                fields.push(continuation);
+                fields
+            },
+        })
     }
 
     fn again_result_type(&self, node: &crate::parser::Node) -> Result<Type, String> {
@@ -4367,11 +4551,324 @@ impl Lowerer {
                 arms.push(self.own_yield_arm(handler, &name, variable, convert)?);
             }
         }
+        arms.extend(self.own_once_arms(handler, variable, convert)?);
         if convert.forwarding {
             arms.extend(self.forward_yield_arms(handler, variable, convert)?);
+            arms.extend(self.forward_once_arms(handler, variable, convert)?);
             arms.extend(self.forward_fail_arms(handler, variable, convert)?);
         }
         Ok(arms)
+    }
+
+    fn own_once_arms(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        variable: &Expression,
+        convert: &ConvertCtx,
+    ) -> Result<Vec<(String, Expression)>, String> {
+        let mut arms = Vec::new();
+        for name in handler_operations(handler, crate::parser::OpKind::Once) {
+            if let Some(constructor) = self.registered_once_constructor(&name) {
+                arms.push(self.own_once_arm(handler, &name, &constructor, variable, convert)?);
+            }
+        }
+        Ok(arms)
+    }
+
+    fn once_payloads(
+        &self,
+        value: &Expression,
+        constructor: &str,
+        signature: &Signature,
+    ) -> Result<Vec<Expression>, String> {
+        let arity = once_arity(constructor).max(1);
+        let mut fields = Vec::new();
+        for index in 0..arity {
+            let ty = signature
+                .parameters
+                .get(index)
+                .cloned()
+                .unwrap_or(Type::Void);
+            fields.push(project(value, constructor, index, ty));
+        }
+        Ok(fields)
+    }
+
+    fn own_once_arm(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        operation: &str,
+        constructor: &str,
+        variable: &Expression,
+        convert: &ConvertCtx,
+    ) -> Result<(String, Expression), String> {
+        let signature = self
+            .operation_types
+            .get(constructor)
+            .cloned()
+            .ok_or("once type missing")?;
+        let mut arguments = self.once_payloads(variable, constructor, &signature)?;
+        if signature.parameters.is_empty() {
+            arguments.clear();
+        }
+        let continuation = project(
+            variable,
+            constructor,
+            once_arity(constructor).max(1),
+            convert.continuation_ty(signature.result.clone()),
+        );
+        let resume = self.continuation_calling_convert(continuation, convert)?;
+        let arm = self.handled_once_arm(handler, operation, arguments)?;
+        let called = Expression::call_closure(resume, vec![arm])?;
+        Ok((
+            constructor.into(),
+            self.finish_convert_arm(called, convert)?,
+        ))
+    }
+
+    fn handled_once_arm(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        operation: &str,
+        arguments: Vec<Expression>,
+    ) -> Result<Expression, String> {
+        let saved = std::mem::replace(&mut self.open_once, false);
+        let result = self.with_handler_arm(handler, operation, arguments);
+        self.open_once = saved;
+        result
+    }
+
+    fn with_handler_arm(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        operation: &str,
+        arguments: Vec<Expression>,
+    ) -> Result<Expression, String> {
+        let saved_stack = self.handler_stack.clone();
+        if self.handler_for(operation).is_none() {
+            self.handler_stack.push(handler.clone());
+        }
+        let result = self.handled_operation(operation, arguments);
+        self.handler_stack = saved_stack;
+        result
+    }
+
+    fn forward_once_arms(
+        &mut self,
+        handler: &crate::parser::HandlerDecl,
+        variable: &Expression,
+        convert: &ConvertCtx,
+    ) -> Result<Vec<(String, Expression)>, String> {
+        let operations: Vec<_> = self.once_ids.keys().cloned().collect();
+        let mut arms = Vec::new();
+        for operation in operations {
+            if handler_has_operation(handler, &operation) {
+                continue;
+            }
+            let Some(constructor) = self.registered_once_constructor(&operation) else {
+                continue;
+            };
+            let signature = self
+                .operation_types
+                .get(&constructor)
+                .cloned()
+                .ok_or("once type missing")?;
+            let continuation = project(
+                variable,
+                &constructor,
+                once_arity(&constructor).max(1),
+                convert.continuation_ty(signature.result.clone()),
+            );
+            let wrapped = self.continuation_calling_convert(continuation, convert)?;
+            let mut fields = self.once_payloads(variable, &constructor, &signature)?;
+            fields.push(wrapped);
+            arms.push((
+                constructor.clone(),
+                Expression::Construct {
+                    constructor,
+                    fields,
+                    result: convert.outgoing.clone(),
+                },
+            ));
+        }
+        Ok(arms)
+    }
+
+    fn again_bind_once(
+        &mut self,
+        constructor: &str,
+        input: &Type,
+        bind: FunctionId,
+        signature: &Signature,
+        value: &Expression,
+        rest: &Expression,
+    ) -> Result<Expression, String> {
+        let input = input.clone();
+        let param = self.next;
+        self.next += 1;
+        let continuation = project(
+            value,
+            constructor,
+            once_arity(constructor).max(1),
+            Type::Closure(vec![input.clone()], Box::new(value.ty())),
+        );
+        let resumed = Expression::call_closure(
+            continuation,
+            vec![Expression::Variable {
+                id: param,
+                ty: input.clone(),
+            }],
+        )?;
+        let body = Expression::call_direct(bind, signature, vec![resumed, rest.clone()])?;
+        let captures = [value, rest]
+            .into_iter()
+            .map(|value| match value {
+                Expression::Variable { id, ty } => Ok((*id, ty.clone())),
+                _ => Err("once bind requires variables".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let id = FunctionId(self.next_function);
+        self.next_function += 1;
+        self.continuation_function(
+            id,
+            (param, input),
+            captures,
+            body.in_tail_position(),
+            &signature.result,
+        )
+    }
+
+    fn call_once_default(
+        &mut self,
+        operation: &str,
+        arguments: Vec<Expression>,
+        result: &Type,
+    ) -> Result<Expression, String> {
+        let definition = self
+            .default_operations
+            .get(operation)
+            .cloned()
+            .ok_or_else(|| format!("unhandled operation {operation}"))?;
+        if arguments.is_empty() {
+            let (function, signature) =
+                self.specialize_function(&definition, vec![], Some(result))?;
+            return self.specialized_call(function, &signature, vec![]);
+        }
+        let parameters = arguments.iter().map(Expression::ty).collect();
+        let (id, signature) = self.specialize_function(&definition, parameters, Some(result))?;
+        self.specialized_call(id, &signature, arguments)
+    }
+
+    fn unpack_open_once(&mut self, value: Expression) -> Result<Expression, String> {
+        if self.keep_outcome() || !is_outcome(&value.ty()) {
+            return Ok(value);
+        }
+        let (success, _, _) = outcome_parts(&value.ty())?;
+        self.unpack_once_value(value, &success)
+    }
+
+    fn unpack_once_value(
+        &mut self,
+        value: Expression,
+        success: &Type,
+    ) -> Result<Expression, String> {
+        let ty = value.ty();
+        let function = self.unpack_once_function(&ty, success)?;
+        let signature = Signature {
+            parameters: vec![ty],
+            result: success.clone(),
+        };
+        Expression::call_direct(function, &signature, vec![value])
+    }
+
+    fn unpack_once_function(&mut self, ty: &Type, success: &Type) -> Result<FunctionId, String> {
+        let id = FunctionId(self.next_function);
+        self.next_function += 1;
+        let param = self.next;
+        self.next += 1;
+        let variable = Expression::Variable {
+            id: param,
+            ty: ty.clone(),
+        };
+        let done = Expression::Project {
+            value: Box::new(variable.clone()),
+            constructor: DONE.into(),
+            index: 0,
+            result: success.clone(),
+        };
+        let mut arms = vec![(DONE.into(), done)];
+        for operation in self.once_ids.keys().cloned().collect::<Vec<_>>() {
+            let Some(constructor) = self.registered_once_constructor(&operation) else {
+                continue;
+            };
+            let signature = self
+                .operation_types
+                .get(&constructor)
+                .cloned()
+                .ok_or("once type missing")?;
+            arms.push((
+                constructor.clone(),
+                self.resume_unhandled_once(&variable, &constructor, &signature, success, id, ty)?,
+            ));
+        }
+        self.functions.push(Function {
+            captures: Vec::new(),
+            id,
+            name: format!("unpack_once_{}", id.0),
+            signature: Signature {
+                parameters: vec![ty.clone()],
+                result: success.clone(),
+            },
+            parameters: vec![param],
+            body: Expression::Switch {
+                value: Box::new(variable),
+                arms,
+                fallback: Some(Box::new(Expression::Unreachable {
+                    result: success.clone(),
+                })),
+                result: success.clone(),
+            }
+            .in_tail_position(),
+        });
+        Ok(id)
+    }
+
+    fn resume_unhandled_once(
+        &mut self,
+        variable: &Expression,
+        constructor: &str,
+        signature: &Signature,
+        success: &Type,
+        unpack: FunctionId,
+        outcome: &Type,
+    ) -> Result<Expression, String> {
+        let operation = self
+            .once_ids
+            .iter()
+            .find(|(_, tag)| constructor.starts_with(&format!("{ONCE}#{tag}#")))
+            .map(|(name, _)| name.clone())
+            .ok_or("once operation missing")?;
+        let mut arguments = self.once_payloads(variable, constructor, signature)?;
+        if signature.parameters.is_empty() {
+            arguments.clear();
+        }
+        let result = self.call_once_default(&operation, arguments, &signature.result)?;
+        let continuation = project(
+            variable,
+            constructor,
+            once_arity(constructor).max(1),
+            Type::Closure(vec![signature.result.clone()], Box::new(variable.ty())),
+        );
+        let resumed = Expression::call_closure(continuation, vec![result])?;
+        if is_outcome(&resumed.ty()) {
+            let signature = Signature {
+                parameters: vec![outcome.clone()],
+                result: success.clone(),
+            };
+            Expression::call_direct(unpack, &signature, vec![resumed])
+        } else {
+            Ok(resumed)
+        }
     }
 
     fn finish_convert_arm(
@@ -4905,6 +5402,31 @@ impl Lowerer {
                 },
             ));
         }
+        for operation in self.once_ids.keys().cloned().collect::<Vec<_>>() {
+            let Some(constructor) = self.registered_once_constructor(&operation) else {
+                continue;
+            };
+            let Some(signature_op) = operation_types
+                .get(&constructor)
+                .or_else(|| self.operation_types.get(&constructor))
+            else {
+                continue;
+            };
+            let signature_op = signature_op.clone();
+            let input = signature_op.result.clone();
+            let continuation =
+                self.again_bind_once(&constructor, &input, id, signature, &value, &rest)?;
+            let mut fields = self.once_payloads(&value, &constructor, &signature_op)?;
+            fields.push(continuation);
+            arms.push((
+                constructor.clone(),
+                Expression::Construct {
+                    constructor,
+                    fields,
+                    result: signature.result.clone(),
+                },
+            ));
+        }
         let fail_fallback = Expression::Variable {
             id: parameters[0],
             ty: signature.result.clone(),
@@ -5159,7 +5681,9 @@ impl Lowerer {
         }
         let id = FunctionId(self.next_function);
         self.next_function += 1;
+        let saved_open = std::mem::replace(&mut self.open_once, true);
         let body = self.expression(body);
+        self.open_once = saved_open;
         self.scope = saved;
         let body = body?.in_tail_position();
         let (body, result) = self.lambda_result(body, &declared_result, &signature.result)?;
@@ -5877,7 +6401,10 @@ impl Lowerer {
         let Type::Closure(parameters, result) = ty else {
             return Err("function definition requires a function type".into());
         };
-        let (function, signature) = self.specialize_function(name, parameters, Some(&result))?;
+        let saved = std::mem::replace(&mut self.open_once, true);
+        let specialized = self.specialize_function(name, parameters, Some(&result));
+        self.open_once = saved;
+        let (function, signature) = specialized?;
         Ok(Expression::MakeClosure {
             captures: self.frame_value_captures(),
             function,
@@ -5900,13 +6427,18 @@ impl Lowerer {
         if params.len() != types.len() {
             return Err("function arity mismatch".into());
         }
-        let outcome_answer = self.outcome_answer(&scheme, &types)?;
+        let mut outcome_answer = self.outcome_answer(&scheme, &types)?;
+        let logical: Vec<Type> = types.iter().map(logical_argument).collect();
+        if self.open_once && outcome_answer.is_none() && self.scheme_carries_once(&scheme) {
+            outcome_answer = Signature::specialize_result(&scheme, &logical, None)
+                .ok()
+                .map(|signature| signature.result);
+        }
         let outcome = outcome_answer.is_some();
         // 期待する結果型を渡す単一化用に、source 側の結果型（outcome を外した形）
         // を用意する。引数から結果型が決まらない形（契約の member が返す閉包の
         // 引数など）はこちらから取る。期待する結果型も本体が実際の型で下ろれて
         // いるので、論理型に戻してから単一化する。
-        let logical: Vec<Type> = types.iter().map(logical_argument).collect();
         let inferred = Signature::specialize_result(
             &scheme,
             &logical,
@@ -6232,6 +6764,12 @@ impl Lowerer {
         // 閉包やリストの要素に載った `$Outcome` は top-level ではない。
         // lambda と同じく、論理型が一致するなら lower した型を署名にする。
         if body.ty() != signature.result && logical_argument(&body.ty()) == signature.result {
+            signature.result = body.ty();
+        }
+        if is_outcome(&body.ty())
+            && !is_outcome(&signature.result)
+            && outcome_parts(&body.ty()).is_ok_and(|(success, _, _)| success == signature.result)
+        {
             signature.result = body.ty();
         }
         if body.ty() != signature.result {
