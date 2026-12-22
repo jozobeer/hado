@@ -2101,6 +2101,59 @@ fn zero_argument_again_resumes() {
     );
 }
 
+// `$Yield` / `$Fail` の payload は 1 スロットなので、複数引数を落とすと
+// `check` は通るのに `again arm arity mismatch` で `run` できない。
+#[test]
+fn multi_argument_again_and_abort_keep_every_payload() {
+    runs_effectful_closure_source(
+        "effect Pair\n\
+         again swap(left: Int, right: Int): Int\n\
+         handler Pair as H\n\
+         again swap left right => resume (left + right)\n\
+         return value => value\n\
+         def main = Int.to_string (with H -> swap 2 3)\n",
+        "5",
+    );
+    runs_effectful_closure_source(
+        "effect Stop\n\
+         abort halt(code: Int, msg: Int)\n\
+         handler Stop as H\n\
+         abort halt code msg => code + msg\n\
+         def main = Int.to_string (with H -> halt 2 3)\n",
+        "5",
+    );
+    runs_effectful_closure_source(
+        "effect T\n\
+         again mix(a: Int, b: Int, c: Int): Int\n\
+         handler T as H\n\
+         again mix a b c => resume (a + b + c)\n\
+         return value => value\n\
+         def main = Int.to_string (with H -> mix 1 2 3)\n",
+        "6",
+    );
+    runs_effectful_closure_source(
+        "effect Pair\n\
+         again join(left: String, right: String): String\n\
+         handler Pair as H\n\
+         again join left right => resume (String.concat left right)\n\
+         return value => value\n\
+         def main = with H -> join \"ab\" \"cd\"\n",
+        "abcd",
+    );
+    runs_effectful_closure_source(
+        "effect Stop\n\
+         abort halt(code: Int, msg: Int)\n\
+         effect Ask\n\
+         once ask: Int\n\
+         handler Stop as Outer\n\
+         abort halt code msg => code + msg\n\
+         handler Ask as Inner\n\
+         once ask => halt 2 3\n\
+         def main = Int.to_string (with Outer -> with Inner -> ask)\n",
+        "5",
+    );
+}
+
 // §34: `as p? ->` の値 `e` が効果を持つ Option のとき、単相化は先に outcome を
 // ほどいてから Some/None を見る。`LetQ` を戻したとき `option_propagation` が
 // `$Outcome` を Option と見なして `propagation requires Option` で落ちた。
