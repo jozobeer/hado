@@ -50,6 +50,7 @@ fn convert_types(types: &[Ty]) -> Result<Vec<Type>, UnresolvedType> {
 
 pub(crate) const OUTCOME: &str = "$Outcome";
 pub const ARRAY: &str = "Array";
+pub(crate) const PACK: &str = "$Pack";
 const DONE: &str = "$Done";
 const FAIL: &str = "$Fail";
 const YIELD: &str = "$Yield";
@@ -1723,6 +1724,49 @@ fn project(value: &Expression, constructor: &str, index: usize, result: Type) ->
         constructor: constructor.into(),
         index,
         result,
+    }
+}
+
+/// `$Yield` / `$Fail` の payload は 1 スロットなので、複数引数の操作は
+/// `$Pack` にまとめて運ぶ。0 引数と 1 引数は今までの表現のままにする。
+fn packed_payload_type(parameters: &[Type]) -> Type {
+    match parameters {
+        [] => Type::Void,
+        [one] => one.clone(),
+        many => Type::Data(PACK.into(), many.to_vec()),
+    }
+}
+
+fn pack_operation_payload(arguments: Vec<Expression>) -> Expression {
+    match arguments.len() {
+        0 => Expression::Constant(Constant::Void),
+        1 => arguments.into_iter().next().expect("one argument"),
+        _ => {
+            let types = arguments.iter().map(Expression::ty).collect();
+            Expression::Construct {
+                constructor: PACK.into(),
+                fields: arguments,
+                result: Type::Data(PACK.into(), types),
+            }
+        }
+    }
+}
+
+fn unpack_operation_payload(payload: Expression, arity: usize) -> Result<Vec<Expression>, String> {
+    match arity {
+        0 => Ok(Vec::new()),
+        1 => Ok(vec![payload]),
+        n => {
+            let Type::Data(name, types) = payload.ty() else {
+                return Err("packed operation payload is not data".into());
+            };
+            if name != PACK || types.len() != n {
+                return Err("packed operation payload arity mismatch".into());
+            }
+            Ok((0..n)
+                .map(|index| project(&payload, PACK, index, types[index].clone()))
+                .collect())
+        }
     }
 }
 
@@ -3725,7 +3769,7 @@ impl Lowerer {
             .operation_types
             .get(constructor)
             .ok_or("operation type missing")?;
-        Ok(signature.parameters.first().cloned().unwrap_or(Type::Void))
+        Ok(packed_payload_type(&signature.parameters))
     }
 
     fn fail_constructor(&mut self, operation: &str) -> String {
@@ -4036,10 +4080,7 @@ impl Lowerer {
             result: input.clone(),
         };
         self.operation_types.insert(constructor.clone(), signature);
-        let value = arguments
-            .into_iter()
-            .next()
-            .unwrap_or(Expression::Constant(Constant::Void));
+        let value = pack_operation_payload(arguments);
         let outcome = Type::Data(OUTCOME.into(), vec![input.clone(), answer, Type::Void]);
         let continuation = match rest {
             Some((body, pat)) => self.make_continuation(body, pat, &outcome)?,
@@ -4595,11 +4636,7 @@ impl Lowerer {
         }) else {
             return Err("missing abort arm".into());
         };
-        let arguments = match params.len() {
-            0 => Vec::new(),
-            1 => vec![payload],
-            _ => return Err("abort arm arity mismatch".into()),
-        };
+        let arguments = unpack_operation_payload(payload, params.len())?;
         self.with_params(&params, arguments, |this| {
             let saved = std::mem::replace(&mut this.rewriting_return, true);
             let entered = this.enter_arm(handler);
@@ -4634,12 +4671,8 @@ impl Lowerer {
         let resume_ty = resume.ty();
         let saved_resume = self.resume_binding.replace((id, resume_ty));
         // `again ask: Int` のようにペイロード引数の無い操作は、Yield の第 0 欄が
-        // Void でも腕の params は空。`abort` と同じく個数を合わせて束ねる。
-        let arguments = match params.len() {
-            0 => Vec::new(),
-            1 => vec![value],
-            _ => return Err("again arm arity mismatch".into()),
-        };
+        // Void でも腕の params は空。複数引数は `$Pack` からほどく。
+        let arguments = unpack_operation_payload(value, params.len())?;
         let result = self.with_params(&params, arguments, |this| {
             let saved = std::mem::replace(&mut this.rewriting_return, true);
             let entered = this.enter_arm(handler);
@@ -4677,15 +4710,13 @@ impl Lowerer {
             .clone()
             .or_else(|| self.again_answers.last().cloned())
             .ok_or("abort without handler answer")?;
-        let payload_value = arguments
-            .into_iter()
-            .next()
-            .unwrap_or(Expression::Constant(Constant::Void));
+        let parameters: Vec<Type> = arguments.iter().map(Expression::ty).collect();
+        let payload_value = pack_operation_payload(arguments);
         let constructor = self.fail_constructor(operation);
         self.operation_types.insert(
             constructor.clone(),
             Signature {
-                parameters: vec![payload_value.ty()],
+                parameters,
                 result: Type::Void,
             },
         );
@@ -4893,7 +4924,7 @@ impl Lowerer {
                 continue;
             };
             let input = operation.result.clone();
-            let payload = operation.parameters.first().cloned().unwrap_or(Type::Void);
+            let payload = packed_payload_type(&operation.parameters);
             let continuation =
                 self.again_bind_yield(&constructor, &input, id, signature, &value, &rest)?;
             arms.push((

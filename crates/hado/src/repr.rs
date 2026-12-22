@@ -25,7 +25,10 @@ pub fn machine_type(ty: &Type, checked: &Checked) -> Result<MachineType, String>
 /// 宣言した data 型が箱で表されるか。Outcome・Array は常に箱で、record も箱である。
 /// それ以外は構築子が payload を持つかで決まる（`data_type` が見る）。
 fn is_boxed_data(name: &str, checked: &Checked) -> bool {
-    name == crate::mono::OUTCOME || name == crate::mono::ARRAY || checked.records.contains_key(name)
+    name == crate::mono::OUTCOME
+        || name == crate::mono::ARRAY
+        || name == crate::mono::PACK
+        || checked.records.contains_key(name)
 }
 
 /// 構築子を持つ data 型の表現。payload を持つ構築子が 1 つでもあれば箱、
@@ -148,6 +151,19 @@ pub fn constructor_layout(
         };
         return Ok(Some(aggregate_layout(&fields, pointer_bytes, true)?));
     }
+    if constructor == crate::mono::PACK {
+        let Type::Data(name, args) = ty else {
+            return Err("packed operation payload requires a data type".into());
+        };
+        if name != crate::mono::PACK {
+            return Err("packed operation payload type mismatch".into());
+        }
+        let fields = args
+            .iter()
+            .map(|field| machine_type(field, checked))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Some(aggregate_layout(&fields, pointer_bytes, true)?));
+    }
     let scheme = checked
         .constructors
         .get(constructor)
@@ -210,6 +226,12 @@ pub fn function_signature(
 pub fn constructor_tag(constructor: &str, ty: &Type, checked: &Checked) -> Result<u32, String> {
     if let Some(tag) = crate::mono::outcome_tag(constructor) {
         return Ok(tag);
+    }
+    if constructor == crate::mono::PACK {
+        return match ty {
+            Type::Data(name, _) if name == crate::mono::PACK => Ok(0),
+            _ => Err("packed operation payload type mismatch".into()),
+        };
     }
     let scheme = checked
         .constructors
