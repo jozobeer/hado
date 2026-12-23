@@ -513,6 +513,11 @@ fn build_mono_expr(
             closure,
             arguments,
             result,
+        }
+        | Expression::TailCallClosure {
+            closure,
+            arguments,
+            result,
         } => {
             let (signature, code, values) =
                 prepare_closure_call(builder, closure, arguments, result, variables, checked)?;
@@ -520,6 +525,11 @@ fn build_mono_expr(
             builder.inst_results(call)[0]
         }
         Expression::CallDirect {
+            function,
+            arguments,
+            result,
+        }
+        | Expression::TailCall {
             function,
             arguments,
             result,
@@ -554,7 +564,6 @@ fn build_mono_expr(
         Expression::Binary { op, left, right } => {
             build_binary(builder, *op, left, right, variables, checked)?
         }
-        _ => return Err("IR expression code generation is not implemented".into()),
     })
 }
 
