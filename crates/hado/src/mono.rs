@@ -1220,6 +1220,125 @@ impl Lowerer {
         })
     }
 
+    /// 引数を取る `once` の名前は関数値である。0 引数の呼び出しにすると、
+    /// handler の下では腕の個数が合わず `handler arm arity mismatch` で止まる。
+    /// 既定実装のある `once` は、空引数の経路が定義そのものを返す。
+    /// `again` と `abort` は継続と答え型の扱いが別なので、ここでは触らない。
+    fn operation_as_value(
+        &mut self,
+        node: &crate::parser::Node,
+        name: &str,
+        kind: crate::parser::OpKind,
+    ) -> Result<Expression, String> {
+        if kind != crate::parser::OpKind::Once || !self.operation_is_function_value(node) {
+            return self.operation(node, name, Vec::new(), kind);
+        }
+        if self.handler_for(name).is_none() && self.default_operations.contains_key(name) {
+            return self.operation(node, name, Vec::new(), kind);
+        }
+        self.operation_closure(node, name, kind)
+    }
+
+    fn operation_is_function_value(&self, node: &crate::parser::Node) -> bool {
+        self.value_types.get(&node.span).is_some_and(|ty| {
+            matches!(
+                self.specialization.resolve(ty),
+                crate::types::Ty::Fn(parameters, _, _) if !parameters.is_empty()
+            )
+        })
+    }
+
+    fn operation_closure(
+        &mut self,
+        node: &crate::parser::Node,
+        name: &str,
+        kind: crate::parser::OpKind,
+    ) -> Result<Expression, String> {
+        let inferred = self
+            .value_types
+            .get(&node.span)
+            .cloned()
+            .ok_or("missing operation value type")?;
+        let resolved = self.specialization.resolve(&inferred);
+        let Type::Closure(_, result) =
+            Type::try_from(&resolved).map_err(|_| "operation value type is not concrete")?
+        else {
+            return Err("operation value is not a function".into());
+        };
+        let declared_result = match self.actual_type(&resolved) {
+            Ok(Type::Closure(_, declared)) => *declared,
+            _ => result.as_ref().clone(),
+        };
+        let types = self.operation_parameter_types(&resolved)?;
+        let signature = Signature {
+            parameters: types.clone(),
+            result: *result,
+        };
+        let (parameters, arguments) = self.operation_parameter_vars(types);
+        let captures = self.carry_frame_value_args();
+        let body = self
+            .operation(node, name, arguments, kind)?
+            .in_tail_position();
+        let (body, result) = self.lambda_result(body, &declared_result, &signature.result)?;
+        let signature = Signature {
+            parameters: signature.parameters,
+            result,
+        };
+        Ok(self.make_operation_closure(signature, parameters, captures, body))
+    }
+
+    fn operation_parameter_types(&self, resolved: &crate::types::Ty) -> Result<Vec<Type>, String> {
+        match resolved {
+            crate::types::Ty::Fn(parameters, _, _) => parameters
+                .iter()
+                .map(|parameter| {
+                    self.actual_type(parameter)
+                        .map_err(|_| "operation value type is not concrete".into())
+                })
+                .collect(),
+            _ => Err("operation value is not a function".into()),
+        }
+    }
+
+    fn operation_parameter_vars(&mut self, types: Vec<Type>) -> (Vec<usize>, Vec<Expression>) {
+        let mut parameters = Vec::new();
+        let mut arguments = Vec::new();
+        for ty in types {
+            let id = self.next;
+            self.next += 1;
+            arguments.push(Expression::Variable { id, ty: ty.clone() });
+            parameters.push(id);
+        }
+        (parameters, arguments)
+    }
+
+    fn make_operation_closure(
+        &mut self,
+        signature: Signature,
+        parameters: Vec<usize>,
+        captures: Vec<(usize, Type)>,
+        body: Expression,
+    ) -> Expression {
+        let id = FunctionId(self.next_function);
+        self.next_function += 1;
+        self.functions.push(Function {
+            id,
+            name: format!("operation_{}", id.0),
+            signature: signature.clone(),
+            parameters,
+            captures: captures.clone(),
+            body,
+        });
+        Expression::MakeClosure {
+            function: id,
+            signature,
+            captures: captures
+                .into_iter()
+                .map(|(id, ty)| Expression::Variable { id, ty })
+                .collect(),
+        }
+    }
+
     fn name_expression(
         &mut self,
         node: &crate::parser::Node,
@@ -1227,7 +1346,7 @@ impl Lowerer {
     ) -> Result<Expression, String> {
         if !self.scope.contains_key(name) {
             if let Some(kind) = self.operations.get(name).copied() {
-                return self.operation(node, name, vec![], kind);
+                return self.operation_as_value(node, name, kind);
             }
         }
         if crate::names::is_upper_reference(name) {

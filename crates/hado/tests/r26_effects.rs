@@ -2483,3 +2483,100 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+// 引数を取る `once` を値として束ねると、単相化が 0 引数の呼び出しにしていた。
+// handler の下では腕の個数が合わず `handler arm arity mismatch` で落ちる。
+// 直接呼び `ask 3` は 4 を返す。
+#[test]
+fn handled_once_operation_used_as_a_value_can_be_called() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         once ask(n: Int): Int\n\
+         handler Ask as H\n\
+         once ask n => n + 1\n\
+         return value => value\n\
+         def main = Int.to_string (with H -> ask as f -> f 3)\n",
+        "4",
+    );
+}
+
+#[test]
+fn handled_once_operation_with_two_arguments_used_as_a_value() {
+    runs_effectful_closure_source(
+        "effect Pair\n\
+         once put(path: String, n: Int): Int\n\
+         handler Pair as H\n\
+         once put path n => n\n\
+         return value => value\n\
+         def main = Int.to_string (with H -> put as f -> f \"x\" 7)\n",
+        "7",
+    );
+}
+
+#[test]
+fn handled_once_operation_sees_handler_value_arguments() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         once ask(n: Int): Int\n\
+         handler Ask as H(k: Int)\n\
+         once ask n => n + k\n\
+         return value => value\n\
+         def main = Int.to_string (with H(10) -> ask as f -> f 3)\n",
+        "13",
+    );
+}
+
+#[test]
+fn zero_argument_once_is_still_called_by_name() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         once ask: Int\n\
+         handler Ask as H\n\
+         once ask => 7\n\
+         return value => value\n\
+         def main = Int.to_string (with H -> ask)\n",
+        "7",
+    );
+}
+
+#[test]
+fn mocked_read_file_used_as_a_value_returns_the_handler_bytes() {
+    runs_effectful_closure_source(
+        "handler Io as Mock\n\
+         once read_file _ => Bytes.of_string \"mocked\"\n\
+         once write_file _ _ => ()\n\
+         once log _ => ()\n\
+         once log_error _ => ()\n\
+         once read_dir _ => []\n\
+         once read_stdin => Bytes.of_string \"\"\n\
+         return value => value\n\
+         def main =\n\
+           with Mock ->\n\
+           read_file as f ->\n\
+           f \"ignored\" as b ->\n\
+           Bytes.to_string b\n",
+        "mocked",
+    );
+}
+
+// handler の下で `$Done` に包むと、腕や lambda の末尾呼び出しが値位置に残る。
+// emit が TailCall を値として組めず `IR expression code generation is not implemented` だった。
+#[test]
+fn handler_lambda_that_tail_calls_a_function_still_runs() {
+    runs_effectful_closure_source(
+        "handler Io as Mock\n\
+         once read_file _ => Bytes.of_string \"mocked\"\n\
+         once write_file _ _ => ()\n\
+         once log _ => ()\n\
+         once log_error _ => ()\n\
+         once read_dir _ => []\n\
+         once read_stdin => Bytes.of_string \"\"\n\
+         return value => value\n\
+         def main =\n\
+           with Mock ->\n\
+           fn(s => Bytes.of_string s) as f ->\n\
+           f \"mocked\" as b ->\n\
+           Int.to_string (Bytes.length b)\n",
+        "6",
+    );
+}
