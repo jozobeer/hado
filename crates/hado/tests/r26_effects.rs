@@ -2483,3 +2483,104 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+// 引数を取る `again` / `abort` を値として束ねると、単相化が 0 引数の呼び出しに
+// していた。直接呼びは動くが、`pick as f -> f 3` は check が通り run が落ちる。
+#[test]
+fn handled_again_operation_used_as_a_value_can_be_called() {
+    runs_effectful_closure_source(
+        "effect Choice\n\
+         again pick(n: Int): Int\n\
+         handler Choice as C\n\
+         again pick n => resume (n + 1)\n\
+         return value => value\n\
+         def main =\n\
+           with C ->\n\
+           pick as f ->\n\
+           f 3 as n ->\n\
+           Int.to_string (n + 10)\n",
+        "14",
+    );
+}
+
+#[test]
+fn handled_again_operation_passed_to_a_higher_order_function() {
+    runs_effectful_closure_source(
+        "effect Choice\n\
+         again pick(n: Int): Int\n\
+         handler Choice as C\n\
+         again pick n => resume n\n\
+         return value => value\n\
+         def apply f x => f x\n\
+         def main =\n\
+           with C ->\n\
+           apply pick 3 as n ->\n\
+           Int.to_string n\n",
+        "3",
+    );
+}
+
+#[test]
+fn handled_abort_operation_used_as_a_value_can_be_called() {
+    runs_effectful_closure_source(
+        "effect Fail\n\
+         abort boom(n: Int)\n\
+         handler Fail as H\n\
+         abort boom n => n\n\
+         def main = Int.to_string (with H -> boom as f -> f 7)\n",
+        "7",
+    );
+}
+
+#[test]
+fn handled_abort_operation_passed_to_a_higher_order_function() {
+    runs_effectful_closure_source(
+        "effect Fail\n\
+         abort boom(n: Int)\n\
+         handler Fail as H\n\
+         abort boom n => n + 1\n\
+         def apply f x => f x\n\
+         def main = Int.to_string (with H -> apply boom 7)\n",
+        "8",
+    );
+}
+
+#[test]
+fn raise_used_as_a_value_aborts_when_called() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "def main =\n  raise as f ->\n  f { message = \"boom\" } ->\n  1\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, b"boom\n");
+}
+
+#[test]
+fn zero_argument_again_and_abort_are_still_called_by_name() {
+    runs_effectful_closure_source(
+        "effect Choice\n\
+         again pick: Int\n\
+         handler Choice as C\n\
+         again pick => resume 4\n\
+         return value => value\n\
+         def main = with C -> pick as n -> Int.to_string n\n",
+        "4",
+    );
+    runs_effectful_closure_source(
+        "effect Fail\n\
+         abort boom\n\
+         handler Fail as H\n\
+         abort boom => 9\n\
+         def main = Int.to_string (with H -> boom)\n",
+        "9",
+    );
+}
