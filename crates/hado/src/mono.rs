@@ -4662,8 +4662,23 @@ impl Lowerer {
         arguments: Vec<Expression>,
         operation: &str,
     ) -> Result<Expression, String> {
-        let success = self.node_type(node).unwrap_or(Type::Void);
+        // §35: `e ->` は abort の結果を捨てるので、推論がその型を変数のまま
+        // 残すことがある。Fail の outcome には handler の答えと同じ成功型が
+        // 要る。無い型を Void にすると Done の腕だけ Void になり、abort の腕
+        // の Int と食い違う。
+        let success = self.abort_success_type(node);
         self.abort_outcome_with(arguments, operation, success)
+    }
+
+    fn abort_success_type(&self, node: &crate::parser::Node) -> Type {
+        if let Some(ty) = self.node_type(node) {
+            return ty;
+        }
+        self.context_answer
+            .clone()
+            .or_else(|| self.handler_answers.last().cloned().flatten())
+            .or_else(|| self.again_answers.last().cloned())
+            .unwrap_or(Type::Void)
     }
 
     fn abort_outcome_with(
