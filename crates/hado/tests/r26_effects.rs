@@ -2483,3 +2483,36 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+// §35: `e ->` は abort の結果を捨てるので、推論がその型を決めないことがある。
+// `abort_outcome` が無い型を Void にすると、`run` が
+// `handler arms disagree on the answer type` で落ちていた。同じ abort を
+// `fail as n -> n + 1` と束ねると `n` が型を決めるので、もともと通っていた。
+#[test]
+fn abort_discard_keeps_the_handler_answer_type() {
+    runs_effectful_closure_source(
+        "effect Fail\n\
+         abort fail\n\
+         handler Fail as F\n\
+         abort fail => 0\n\
+         return value => value\n\
+         def main = Int.to_string (with F -> fail -> 1)\n",
+        "0",
+    );
+    runs_effectful_closure_source(
+        "handler Error as Catch\n\
+         abort raise _ => 0\n\
+         return value => value\n\
+         def main = Int.to_string (with Catch -> raise { message = \"x\" } -> 1)\n",
+        "0",
+    );
+    runs_effectful_closure_source(
+        "effect Fail\n\
+         abort fail\n\
+         handler Fail as F\n\
+         abort fail => 0\n\
+         return value => value\n\
+         def main = Int.to_string (with F -> fail as n -> n + 1)\n",
+        "0",
+    );
+}
