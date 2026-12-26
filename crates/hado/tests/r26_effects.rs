@@ -2459,6 +2459,30 @@ fn one_resume_runs_the_continuation_once() {
     assert!(output.stderr.is_empty());
 }
 
+// `with H -> ask` を外側の handler の下で引数や field に置くと、ANF はまだ
+// `H` を stack に載せていない。腕の `/` が外側の `$Outcome` を返すのに、
+// `with` を効果なしと見て持ち上げないので、成功値が `$Outcome` のまま
+// `Int` として読まれる。束縛してから使えばもともと 4 になる。
+#[test]
+fn once_handler_arm_effect_is_lifted_when_the_with_is_an_argument() {
+    runs_effectful_closure_source(
+        "effect Ask\nonce ask: Int\nhandler Ask as H\nonce ask => 8 / 2\nhandler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef main = with Catch -> Int.to_string (with H -> ask)\n",
+        "4",
+    );
+    runs_effectful_closure_source(
+        "effect Ask\nonce ask: Int\nhandler Ask as H\nonce ask => 8 / 0\nhandler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ndef main = with Catch -> Int.to_string (with H -> ask)\n",
+        "caught",
+    );
+}
+
+#[test]
+fn once_handler_arm_effect_is_lifted_when_the_with_is_a_record_field() {
+    runs_effectful_closure_source(
+        "effect Ask\nonce ask: Int\nhandler Ask as H\nonce ask => 8 / 2\nhandler Error as Catch\nabort raise _ => \"caught\"\nreturn value => value\ntype R = { n: Int }\ndef main = with Catch -> { n = with H -> ask } as r -> Int.to_string r.n\n",
+        "4",
+    );
+}
+
 #[test]
 fn resume_in_only_one_arm_still_runs_once() {
     let case = Case::new();
