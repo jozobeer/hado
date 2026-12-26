@@ -513,6 +513,10 @@ struct Lowerer {
     definitions: std::collections::BTreeMap<String, crate::parser::Def>,
     functions: Vec<Function>,
     checking_once: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// ANF が `with H -> body` を外側から見るとき、`H` はまだ `handler_stack` に
+    /// 無い。本体の `once` が腕の効果を運ぶかを判定するあいだだけ、入る handler
+    /// の名前を積む。
+    analysis_handlers: std::cell::RefCell<Vec<String>>,
     // 継続を張り替える binder は、本体の lower が進んで yield の tag が
     // 登録された後に組む。相互再帰の途中で組むと腕が欠ける。
     pending_binds: Vec<(
@@ -589,12 +593,29 @@ pub fn lower_expression(node: &crate::parser::Node) -> Result<Expression, String
 
 impl Lowerer {
     fn contains_again(&self, node: &crate::parser::Node) -> bool {
+        if let crate::parser::NodeKind::With {
+            handler,
+            args,
+            body,
+            ..
+        } = &node.kind
+        {
+            return args.iter().any(|arg| self.contains_again(arg))
+                || self.with_analysis_handler(&handler.name, || self.contains_again(body));
+        }
         self.is_again_node(node)
             || (matches!(node.kind, crate::parser::NodeKind::Resume)
                 && matches!(&self.resume_binding, Some((_, Type::Closure(_, result))) if is_outcome(result)))
             || crate::check::children(node)
                 .iter()
                 .any(|child| self.contains_again(child))
+    }
+
+    fn with_analysis_handler<T>(&self, name: &str, walk: impl FnOnce() -> T) -> T {
+        self.analysis_handlers.borrow_mut().push(name.to_owned());
+        let result = walk();
+        self.analysis_handlers.borrow_mut().pop();
+        result
     }
 
     // handler の無い `once` 操作は既定実装を呼ぶので、既定実装が効果を運ぶなら
@@ -681,6 +702,16 @@ impl Lowerer {
     }
 
     fn contains_handled_call(&self, node: &crate::parser::Node) -> bool {
+        if let crate::parser::NodeKind::With {
+            handler,
+            args,
+            body,
+            ..
+        } = &node.kind
+        {
+            return args.iter().any(|arg| self.contains_handled_call(arg))
+                || self.with_analysis_handler(&handler.name, || self.contains_handled_call(body));
+        }
         if self.division_needs_raise_handler(node) {
             return true;
         }
@@ -3834,6 +3865,15 @@ impl Lowerer {
     }
 
     fn handler_for(&self, operation: &str) -> Option<&crate::parser::HandlerDecl> {
+        for name in self.analysis_handlers.borrow().iter().rev() {
+            if let Some(handler) = self.handlers.get(name) {
+                if handler.arms.iter().any(|arm| {
+                    matches!(arm, crate::parser::HandlerArm::Operation { name, .. } if name == operation)
+                }) {
+                    return Some(handler);
+                }
+            }
+        }
         self.handler_stack
             .iter()
             .enumerate()
