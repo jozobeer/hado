@@ -3803,9 +3803,20 @@ impl Checker<'_> {
             return Ok((Vec::new(), ty));
         };
         let op_ty = args.pop().unwrap_or(*effect.clone());
-        let _ = self
-            .inference
-            .row_contained(&Row::Closed(vec![*effect]), row);
+        // 本体の行にこの効果が無いとき、`row_contained` で足すと `with` の
+        // 外側の行まで同じ行変数を共有して効果が漏れる。既にあるラベルとだけ
+        // 合わせ、無いときは腕の検査のために新しい実体化のまま返す。
+        let resolved = self.inference.resolve_row(row);
+        let labels = match &resolved {
+            Row::Closed(labels) | Row::Open(_, labels) => labels.as_slice(),
+            Row::Var(_) => &[],
+        };
+        if let Some(label) = labels
+            .iter()
+            .find(|label| effect_ctor(label) == effect_ctor(&effect))
+        {
+            let _ = self.inference.unify(&effect, label);
+        }
         Ok(match op_ty {
             Ty::Fn(params, result, _) => (params, *result),
             result => (Vec::new(), result),
