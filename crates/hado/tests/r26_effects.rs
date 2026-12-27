@@ -2483,3 +2483,67 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn with_strips_the_handled_effect_when_the_body_does_not_perform_it() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "effect Ask\nonce ask: Int\nhandler Ask as H\nonce ask => 5\nreturn value => value + 10\ndef main = with H -> 7\n",
+    );
+    let checked = case.command("check", "main.hd");
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"17\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn pure_function_can_handle_error_around_a_pure_body() {
+    let case = Case::new();
+    case.write(
+        "main.hd",
+        "handler Error as Catch\nabort raise _ => 0\nreturn value => value\ndef f (x: Int): Int Pure => with Catch -> x\ndef main = f 7\n",
+    );
+    let checked = case.command("check", "main.hd");
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"7\n");
+    assert!(output.stderr.is_empty());
+}
