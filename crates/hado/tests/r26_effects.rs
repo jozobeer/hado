@@ -2009,6 +2009,38 @@ fn nested_same_handler_arm_sees_the_outer_value_argument() {
     );
 }
 
+// §38: 同じ handler を本体で入れ子にすると、内側と外側で答え型が違う。
+// 内側の `with` が自分の snapshot を載せないと、腕の `None` が外側の
+// `Option Option` のまま残り、`done payload mismatch` で止まる。
+// 直す前は `check` が通り `run` が落ちた。
+#[test]
+fn nested_with_of_the_same_handler_keeps_the_inner_answer() {
+    runs_effectful_closure_source(
+        "def find n => if n == 0 => absent | n\n\
+         def main = with Maybe -> with Maybe -> find 1\n",
+        "Some(Some(1))",
+    );
+    runs_effectful_closure_source(
+        "def find n => if n == 0 => absent | n\n\
+         def main = with Maybe -> with Maybe -> find 0\n",
+        "Some(None)",
+    );
+    runs_effectful_closure_source(
+        "handler Error as ToOption\n\
+         abort raise _ => None\n\
+         return value => Some(value)\n\
+         def main = with ToOption -> with ToOption -> Int.parse \"1\"\n",
+        "Some(Some(1))",
+    );
+    runs_effectful_closure_source(
+        "handler Error as ToOption\n\
+         abort raise _ => None\n\
+         return value => Some(value)\n\
+         def main = with ToOption -> with ToOption -> Int.parse \"x\"\n",
+        "Some(None)",
+    );
+}
+
 // handler の腕の中の `with` は定義側の 1 節点なので、同じ handler を答え型の
 // 違う外側の `with` に使うと、内側の snapshot は最後の答え型で上書きされる。
 // 直す前は `handler arms disagree on the answer type` で赤。

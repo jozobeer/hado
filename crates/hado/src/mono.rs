@@ -531,7 +531,8 @@ struct Lowerer {
     with_types: std::collections::HashMap<crate::NodeTypeKey, crate::WithTypes>,
     /// 外側の `with` が型を差し替えている深さ。handler の腕の中の内側の
     /// `with` は定義側の 1 節点なので、`with_types` は最後の答え型のまま。
-    /// 差し替え中は内側を再適用せず、外側の snapshot を使う。
+    /// 腕の lower 中は内側を再適用せず、外側の snapshot を使う。本体に
+    /// 書いた入れ子の `with` は位置が一つなので、その snapshot を載せる。
     with_type_installs: usize,
     operations: std::collections::HashMap<String, crate::parser::OpKind>,
     default_operations: std::collections::HashMap<String, String>,
@@ -3434,8 +3435,9 @@ impl Lowerer {
         // この `with` の本体と腕の節点を、この `with` が推論された型で lower
         // する。同じ節点が答え型の違う別の `with` にも現れると span 単位の表は
         // 最後のもので上書きされているため、ここで差し替える。
-        // 内側の `with` は外側の snapshot に既に入っている。再適用すると
-        // handler 腕の共有節点が最後の答え型で上書きされる。
+        // 腕の中の `with` は外側の snapshot に既に入っている。再適用すると
+        // handler 腕の共有節点が最後の答え型で上書きされる。本体の入れ子は
+        // 同じ handler でも答え型が違うので、その `with` の snapshot を載せる。
         let installed = self.begin_with_types(node.span);
         // §38: 値引数は `with` の位置で 1 回だけ評価する。名前は腕からだけ
         // 見えるので `self.scope` には入れず、`frame_value_args` に持つ。
@@ -3488,7 +3490,10 @@ impl Lowerer {
     }
 
     fn begin_with_types(&mut self, span: crate::parser::Span) -> Option<InstalledTypes> {
-        let installed = if self.with_type_installs == 0 {
+        // 腕の共有節点だけが最後の答え型で上書きされる。本体の入れ子の
+        // `with` は自分の snapshot を持っており、外側の snapshot は同じ
+        // handler の腕を外側の答え型で上書きしている。
+        let installed = if self.with_type_installs == 0 || self.arm_handlers.is_empty() {
             self.with_types
                 .get(&span)
                 .cloned()
