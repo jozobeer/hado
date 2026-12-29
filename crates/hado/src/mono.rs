@@ -972,7 +972,12 @@ impl Lowerer {
             .composite_types
             .get(&node.span)
             .ok_or("missing record type")?;
-        let result = Type::try_from(&self.specialization.resolve(ty))
+        // `try_from` drops effect rows, so a polymorphic field typed
+        // `Fn(Int => Int {Error})` becomes `Closure([Int], Int)` while the
+        // stored lambda still returns `$Outcome`. Constructors already use
+        // `actual_type` for the same reason (`Option.unwrap_or None ...`).
+        let result = self
+            .actual_type(&self.specialization.resolve(ty))
             .map_err(|_| "record type is not concrete")?;
         let fields = fields
             .iter()
@@ -6231,7 +6236,13 @@ impl Lowerer {
         }
         // 閉包やリストの要素に載った `$Outcome` は top-level ではない。
         // lambda と同じく、論理型が一致するなら lower した型を署名にする。
-        if body.ty() != signature.result && logical_argument(&body.ty()) == signature.result {
+        // 多相な容器から取り出した閉包を呼ぶ関数は、scheme の行がまだ開いて
+        // いて `outcome_signature` が結果を包まない。本体が `$Outcome` を
+        // 返し成功型が一致するなら、署名もその Outcome にする。
+        if body.ty() != signature.result
+            && (logical_argument(&body.ty()) == signature.result
+                || (is_outcome(&body.ty()) && strip_outcome(body.ty()) == signature.result))
+        {
             signature.result = body.ty();
         }
         if body.ty() != signature.result {
