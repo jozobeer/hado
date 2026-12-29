@@ -1148,6 +1148,27 @@ fn an_effectful_closure_in_a_polymorphic_record_field_keeps_its_outcome() {
     );
     assert_eq!(output.stdout, b"10\n");
     assert!(output.stderr.is_empty());
+
+    case.write(
+        "main.hd",
+        "handler Error as Catch\nabort raise _ => 0\nreturn value => value\ntype A Box = { f: A }\ndef call b n => b.f n\ndef main = with Catch ->\n  { f = fn(x => 8 / x) } as b ->\n  b.f 2 + call b 0\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"0\n");
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
@@ -1172,6 +1193,27 @@ fn calling_an_effectful_closure_taken_from_option_or_list_keeps_its_outcome() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"6\n");
+    assert!(output.stderr.is_empty());
+
+    case.write(
+        "main.hd",
+        "handler Error as Catch\nabort raise _ => 0\nreturn value => value\ndef from_option o n => if o | Some(f) => f n | None => 1\ndef from_list fs n => if fs | [f, ..._] => f n | [] => 1\ndef main = with Catch -> from_option (Some(fn(x => 8 / x))) 0 + from_list [fn(x => 8 / x)] 2\n",
+    );
+    let built = case.build("main.hd");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = case.run("main.hd");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"0\n");
     assert!(output.stderr.is_empty());
 }
 
