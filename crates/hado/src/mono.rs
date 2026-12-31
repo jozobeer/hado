@@ -48,6 +48,42 @@ fn convert_types(types: &[Ty]) -> Result<Vec<Type>, UnresolvedType> {
     types.iter().map(Type::try_from).collect()
 }
 
+/// Node types can keep an unconstrained data argument after inference
+/// (`List.length []`, `None == None`). The payload is never inspected, so
+/// codegen defaults that argument to `Int`. Scheme specialization stays
+/// strict: an unbound result variable still has to come from the call site
+/// (`false && ping 0`, `Map.empty` used at `String`).
+fn mono_node_type(ty: &Ty) -> Result<Type, UnresolvedType> {
+    match ty {
+        Ty::Adt(name, args) => Ok(Type::Data(
+            name.clone(),
+            args.iter()
+                .map(mono_data_argument)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Ty::Abstract(name, args) => Ok(Type::Abstract(
+            name.clone(),
+            args.iter()
+                .map(mono_data_argument)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Ty::Fn(args, result, _) => Ok(Type::Closure(
+            args.iter()
+                .map(mono_node_type)
+                .collect::<Result<Vec<_>, _>>()?,
+            Box::new(mono_node_type(result)?),
+        )),
+        _ => Type::try_from(ty),
+    }
+}
+
+fn mono_data_argument(ty: &Ty) -> Result<Type, UnresolvedType> {
+    match ty {
+        Ty::Var(_) => Ok(Type::Int),
+        _ => mono_node_type(ty),
+    }
+}
+
 pub(crate) const OUTCOME: &str = "$Outcome";
 pub const ARRAY: &str = "Array";
 const DONE: &str = "$Done";
@@ -972,7 +1008,7 @@ impl Lowerer {
             .composite_types
             .get(&node.span)
             .ok_or("missing record type")?;
-        let result = Type::try_from(&self.specialization.resolve(ty))
+        let result = mono_node_type(&self.specialization.resolve(ty))
             .map_err(|_| "record type is not concrete")?;
         let fields = fields
             .iter()
@@ -1006,7 +1042,7 @@ impl Lowerer {
             Ty::Adt(_, arguments) if arguments.len() == 1 => self.outcome_closure_of(&arguments[0]),
             _ => None,
         };
-        let resolved = Type::try_from(&self.specialization.resolve(&ty))
+        let resolved = mono_node_type(&self.specialization.resolve(&ty))
             .map_err(|_| "list type is not concrete")?;
         let values = items
             .iter()
@@ -1257,7 +1293,7 @@ impl Lowerer {
             .ok_or("missing constructor type")?;
         // 効果多相の callee の中では、この位置の型が `$Outcome` に
         // なっている。構築するのは成功型なので、そこでほどく。
-        let ty = match Type::try_from(&self.specialization.resolve(ty)) {
+        let ty = match mono_node_type(&self.specialization.resolve(ty)) {
             Ok(concrete) if is_outcome(&concrete) => Ty::from(&outcome_parts(&concrete)?.0),
             _ => ty.clone(),
         };
@@ -3819,17 +3855,24 @@ impl Lowerer {
                 name.clone(),
                 arguments
                     .iter()
-                    .map(|argument| self.actual_type(argument))
+                    .map(|argument| self.actual_data_argument(argument))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
             Ty::Abstract(name, arguments) => Ok(Type::Abstract(
                 name.clone(),
                 arguments
                     .iter()
-                    .map(|argument| self.actual_type(argument))
+                    .map(|argument| self.actual_data_argument(argument))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
             other => Type::try_from(other),
+        }
+    }
+
+    fn actual_data_argument(&self, ty: &Ty) -> Result<Type, UnresolvedType> {
+        match ty {
+            Ty::Var(_) => Ok(Type::Int),
+            _ => self.actual_type(ty),
         }
     }
 
