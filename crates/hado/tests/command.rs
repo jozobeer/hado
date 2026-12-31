@@ -67,3 +67,5 @@ mod r9_unused;
 mod repl;
 #[path = "run_cli.rs"]
 mod run_cli;
+#[path = "unconstrained_codegen.rs"]
+mod unconstrained_codegen;
