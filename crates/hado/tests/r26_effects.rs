@@ -2483,3 +2483,51 @@ fn resume_in_only_one_arm_still_runs_once() {
     assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
 }
+
+// §37: 引数を取らない操作の結果型が関数でも、その操作は 0 引数のままである。
+// 結果の `Fn` を操作の引数と読むと、正しい腕は E301 になり、誤った 1 引数の腕だけが通る。
+#[test]
+fn zero_argument_once_can_return_a_function() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         once ask: Fn(Int => Int)\n\
+         handler Ask as H\n\
+         once ask => log \"asked\" -> fn(x => x + 1)\n\
+         def main =\n\
+           with H ->\n\
+           ask as f ->\n\
+           Int.to_string (f 1 + f 2)\n",
+        "asked\n5",
+    );
+}
+
+#[test]
+fn zero_argument_again_can_return_a_function() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         again ask: Fn(Int => Int)\n\
+         handler Ask as H\n\
+         again ask => resume fn(x => x + 1)\n\
+         return value => value\n\
+         def main =\n\
+           with H ->\n\
+           ask as f ->\n\
+           Int.to_string (f 3)\n",
+        "4",
+    );
+}
+
+#[test]
+fn one_argument_once_can_still_return_a_function() {
+    runs_effectful_closure_source(
+        "effect Ask\n\
+         once ask(n: Int): Fn(Int => Int)\n\
+         handler Ask as H\n\
+         once ask n => fn(x => x + n)\n\
+         def main =\n\
+           with H ->\n\
+           ask 3 as f ->\n\
+           Int.to_string (f 4)\n",
+        "7",
+    );
+}
