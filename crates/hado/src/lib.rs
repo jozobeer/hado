@@ -134,6 +134,7 @@ pub struct Checked {
     pub definitions: std::collections::HashMap<String, types::Scheme>,
     pub default_operations: std::collections::HashMap<String, String>,
     pub operations: std::collections::HashMap<String, parser::OpKind>,
+    pub operation_arity: std::collections::HashMap<String, usize>,
 }
 
 impl Checked {

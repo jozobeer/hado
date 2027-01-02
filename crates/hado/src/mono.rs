@@ -534,6 +534,7 @@ struct Lowerer {
     /// 差し替え中は内側を再適用せず、外側の snapshot を使う。
     with_type_installs: usize,
     operations: std::collections::HashMap<String, crate::parser::OpKind>,
+    operation_arity: std::collections::HashMap<String, usize>,
     default_operations: std::collections::HashMap<String, String>,
     handlers: std::collections::HashMap<String, crate::parser::HandlerDecl>,
     handler_stack: Vec<crate::parser::HandlerDecl>,
@@ -798,6 +799,53 @@ impl Lowerer {
                 .contains_key(&self.resolve_definition(name))
     }
 
+    fn applies_nullary_operation_result(
+        &self,
+        callee: &crate::parser::Node,
+        args: &[crate::parser::Node],
+    ) -> bool {
+        let crate::parser::NodeKind::Name(name) = &callee.kind else {
+            return false;
+        };
+        !args.is_empty()
+            && !self.scope.contains_key(name)
+            && self.operations.contains_key(name)
+            && self.operation_arity.get(name).copied() == Some(0)
+    }
+
+    /// `ask 3` で `ask` が 0 引数なら、操作の結果（関数）に 3 を渡す。
+    /// `again` の結果は閉包ではなく yield なので、束縛してから適用する。
+    fn apply_nullary_operation_result(
+        &mut self,
+        node: &crate::parser::Node,
+        callee: &crate::parser::Node,
+        args: &[crate::parser::Node],
+    ) -> Result<Expression, String> {
+        let tmp = format!("$op{}", self.next);
+        self.next += 1;
+        let rewritten = crate::parser::Node {
+            span: node.span,
+            kind: crate::parser::NodeKind::Let {
+                pat: crate::parser::Pattern {
+                    kind: crate::parser::PatternKind::Name(tmp.clone()),
+                    span: callee.span,
+                },
+                value: Box::new(callee.clone()),
+                body: Box::new(crate::parser::Node {
+                    span: node.span,
+                    kind: crate::parser::NodeKind::Apply(
+                        Box::new(crate::parser::Node {
+                            span: callee.span,
+                            kind: crate::parser::NodeKind::Name(tmp),
+                        }),
+                        args.to_vec(),
+                    ),
+                }),
+            },
+        };
+        self.expression(&rewritten)
+    }
+
     fn lift_again_arguments(&mut self, node: &crate::parser::Node) -> Option<crate::parser::Node> {
         use crate::parser::NodeKind::*;
         let mut result = node.clone();
@@ -890,6 +938,9 @@ impl Lowerer {
         match &node.kind {
             NodeKind::Pipe(value, target) => self.pipe_expression(node, value, target),
             NodeKind::Apply(callee, args) | NodeKind::Call(callee, args) => {
+                if self.applies_nullary_operation_result(callee, args) {
+                    return self.apply_nullary_operation_result(node, callee, args);
+                }
                 let arguments = args
                     .iter()
                     .map(|arg| self.expression(arg))
@@ -1615,6 +1666,7 @@ pub fn lower_program(
         composite_types: checked.composite_types.clone(),
         with_types: checked.with_types.clone(),
         operations: checked.operations.clone(),
+        operation_arity: checked.operation_arity.clone(),
         default_operations: checked.default_operations.clone(),
         handlers: ast
             .items
@@ -3925,10 +3977,15 @@ impl Lowerer {
     fn operation_name<'a>(&self, node: &'a crate::parser::Node) -> Option<&'a str> {
         match &node.kind {
             crate::parser::NodeKind::Name(name) => Some(name.as_str()),
-            crate::parser::NodeKind::Apply(callee, _)
-            | crate::parser::NodeKind::Call(callee, _) => {
+            crate::parser::NodeKind::Apply(callee, args)
+            | crate::parser::NodeKind::Call(callee, args) => {
                 if let crate::parser::NodeKind::Name(name) = &callee.kind {
-                    Some(name.as_str())
+                    // 0 引数の操作に続く適用は、返った関数の呼び出しである。
+                    if !args.is_empty() && self.operation_arity.get(name).copied() == Some(0) {
+                        None
+                    } else {
+                        Some(name.as_str())
+                    }
                 } else {
                     None
                 }
