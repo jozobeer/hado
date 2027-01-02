@@ -80,6 +80,9 @@ struct Checker<'a> {
     handlers: HashMap<String, String>,
     handler_decls: HashMap<String, HandlerDecl>,
     operations: HashMap<String, OpKind>,
+    /// 宣言された操作の引数の個数。結果型が `Fn` でも、0 引数の操作を
+    /// 1 引数と取り違えないために持つ。
+    operation_arity: HashMap<String, usize>,
     default_operations: HashMap<String, String>,
     operation_result_rows: HashMap<String, Row>,
     resume_type: Option<Ty>,
@@ -188,6 +191,7 @@ pub(crate) fn infer_with_diagnostics(
         handlers: HashMap::new(),
         handler_decls: HashMap::new(),
         operations: HashMap::new(),
+        operation_arity: HashMap::new(),
         default_operations: HashMap::new(),
         operation_result_rows: HashMap::new(),
         resume_type: None,
@@ -257,6 +261,7 @@ pub(crate) fn infer_with_diagnostics(
                 .map(|name| (name.clone(), checker.values[name].clone()))
                 .collect(),
             operations: checker.operations.clone(),
+            operation_arity: checker.operation_arity.clone(),
             default_operations: checker.default_operations.clone(),
         },
         checker.deferred,
@@ -3442,6 +3447,7 @@ impl Checker<'_> {
         };
         self.operation_result_rows
             .insert(op.name.clone(), result_row);
+        self.operation_arity.insert(op.name.clone(), args.len());
         let op_ty = if args.is_empty() {
             result
         } else {
@@ -3806,10 +3812,19 @@ impl Checker<'_> {
         let _ = self
             .inference
             .row_contained(&Row::Closed(vec![*effect]), row);
-        Ok(match op_ty {
+        Ok(self.operation_payload_parts(name, op_ty))
+    }
+
+    /// 0 引数の操作は、結果型が `Fn` でも引数を持たない。結果の `Fn` を
+    /// 操作の引数と読むと、腕の個数が食い違う。
+    fn operation_payload_parts(&self, name: &str, op_ty: Ty) -> (Vec<Ty>, Ty) {
+        if self.operation_arity.get(name).copied() == Some(0) {
+            return (Vec::new(), op_ty);
+        }
+        match op_ty {
             Ty::Fn(params, result, _) => (params, *result),
             result => (Vec::new(), result),
-        })
+        }
     }
 
     fn unwrap_operation(&mut self, name: &str, ty: Ty) -> Ty {
@@ -3831,6 +3846,10 @@ impl Checker<'_> {
             &Row::Closed(vec![*effect]),
             &self.operation_result_rows[name],
         );
+        if self.operation_arity.get(name).copied() == Some(0) {
+            self.add_effects(&row);
+            return op_ty;
+        }
         match op_ty {
             Ty::Fn(params, result, _) => Ty::fn_with(params, *result, row),
             result => {

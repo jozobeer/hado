@@ -2496,8 +2496,8 @@ fn zero_argument_once_can_return_a_function() {
          def main =\n\
            with H ->\n\
            ask as f ->\n\
-           Int.to_string (f 1 + f 2)\n",
-        "asked\n5",
+           Int.to_string (f 1 + f 2 + ask 3)\n",
+        "asked\nasked\n9",
     );
 }
 
@@ -2512,8 +2512,8 @@ fn zero_argument_again_can_return_a_function() {
          def main =\n\
            with H ->\n\
            ask as f ->\n\
-           Int.to_string (f 3)\n",
-        "4",
+           Int.to_string (f 3 + ask 4)\n",
+        "9",
     );
 }
 
